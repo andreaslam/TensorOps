@@ -1,6 +1,9 @@
 import math
 
+import pytest
+
 from tensorops.loss import BCELoss, CrossEntropyLoss, MSELoss
+from tensorops.optim import AdamW
 from tensorops.tensor import Tensor, TensorContext
 from tensorops.utils.models import SequentialModel
 
@@ -200,6 +203,43 @@ def test_tensor_log_numpy():
     assert_allclose(l, expected, rtol=1e-6, atol=1e-6)
 
 
+def test_tensor_pow_equal_lengths_numpy():
+    require_numpy()
+    base_vals = [1.5, 2.0, 3.0]
+    exponent_vals = [2.0, 3.0, 0.5]
+    with TensorContext() as tc:
+        result = Tensor(base_vals, requires_grad=False) ** Tensor(
+            exponent_vals, requires_grad=False
+        )
+        tc.forward()
+
+    expected = np.power(
+        np.asarray(base_vals, dtype=np.float64),
+        np.asarray(exponent_vals, dtype=np.float64),
+    )
+    assert_allclose(result, expected)
+
+
+def test_tensor_pow_scalar_broadcasting_numpy():
+    require_numpy()
+    values = [1.5, 2.0, 3.0]
+    exponents = [2.0, 3.0, 0.5]
+    with TensorContext() as tc:
+        scalar_base = 2.0 ** Tensor(exponents, requires_grad=False)
+        scalar_exponent = Tensor(values, requires_grad=False) ** 2.0
+        tc.forward()
+
+    assert_allclose(scalar_base, np.power(2.0, np.asarray(exponents)))
+    assert_allclose(scalar_exponent, np.power(np.asarray(values), 2.0))
+
+
+def test_tensor_pow_rejects_unequal_non_scalar_lengths():
+    with pytest.raises(AssertionError, match="Tensor lengths must match"):
+        Tensor([2.0, 3.0], requires_grad=False) ** Tensor(
+            [2.0, 3.0, 4.0], requires_grad=False
+        )
+
+
 def test_mse_loss_numpy():
     require_numpy()
     actual_vals = [[1.0, 2.0], [3.0, 4.0]]
@@ -396,6 +436,62 @@ def test_model_linear_forward_torch():
     assert_allclose(out, out_t.tolist(), rtol=1e-5, atol=1e-5)
 
 
+def test_adamw_single_step_torch():
+    require_torch()
+    values = [0.5, -1.25, 2.0]
+    gradients = [0.1, -0.2, 0.3]
+    parameter = Tensor(values, requires_grad=True, weight=True)
+    parameter.grads = Tensor(gradients, requires_grad=False)
+    optimiser = AdamW(
+        [parameter],
+        lr=2e-4,
+        betas=(0.9, 0.999),
+        eps=1e-8,
+        weight_decay=0.01,
+    )
+    optimiser.step()
+
+    torch_parameter = torch.tensor(values, dtype=torch.float32, requires_grad=True)
+    torch_parameter.grad = torch.tensor(gradients, dtype=torch.float32)
+    torch_optimiser = torch.optim.AdamW(
+        [torch_parameter],
+        lr=2e-4,
+        betas=(0.9, 0.999),
+        eps=1e-8,
+        weight_decay=0.01,
+    )
+    torch_optimiser.step()
+    assert_allclose(parameter, torch_parameter.tolist(), rtol=1e-5, atol=1e-6)
+
+
+def test_model_and_optimizer_pickle_round_trip():
+    import os
+    import tempfile
+
+    model = TinyLinearModel(MSELoss(), batch_size=1, in_features=2, out_features=1)
+    model_path = tempfile.mktemp(suffix=".pkl")
+    try:
+        model.save(model_path)
+        restored = model.load(model_path)
+        assert len(restored.get_weights()) == len(model.get_weights())
+    finally:
+        if os.path.exists(model_path):
+            os.remove(model_path)
+
+    parameter = Tensor([1.0, 2.0], requires_grad=True, weight=True)
+    parameter.grads = Tensor([0.1, 0.2], requires_grad=False)
+    optimiser = AdamW([parameter], lr=1e-3)
+    optimiser.step()
+    optimiser_path = tempfile.mktemp(suffix=".pkl")
+    try:
+        optimiser.save(optimiser_path)
+        restored_optimiser = optimiser.load(optimiser_path)
+        assert restored_optimiser.t == optimiser.t
+    finally:
+        if os.path.exists(optimiser_path):
+            os.remove(optimiser_path)
+
+
 def run_all_tests():
     tests = [
         ("tensor_basic_ops_numpy", test_tensor_basic_ops_numpy),
@@ -414,6 +510,8 @@ def run_all_tests():
         ("tensor_softmax_grad_torch", test_tensor_softmax_grad_torch),
         ("model_linear_forward_numpy", test_model_linear_forward_numpy),
         ("model_linear_forward_torch", test_model_linear_forward_torch),
+        ("adamw_single_step_torch", test_adamw_single_step_torch),
+        ("model_and_optimizer_pickle_round_trip", test_model_and_optimizer_pickle_round_trip),
     ]
 
     failures = []

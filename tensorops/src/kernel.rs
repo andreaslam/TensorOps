@@ -364,6 +364,22 @@ impl KernelTensorOps {
 }
 
 impl KernelTensorOps {
+    fn validate_vec_pow_lengths(&self, lengths: &[usize], work_size: usize) -> Result<(), PyErr> {
+        if lengths.len() < 2 {
+            return Ok(());
+        }
+
+        let base_len = lengths[0];
+        let exponent_len = lengths[1];
+        if base_len != exponent_len && base_len != 1 && exponent_len != 1 {
+            return Err(PyValueError::new_err(format!(
+                "Kernel {}: VecPow inputs must have equal lengths or one scalar length 1; got base length {} and exponent length {} (work size {}).",
+                self.kernel_id, base_len, exponent_len, work_size
+            )));
+        }
+        Ok(())
+    }
+
     pub fn prepare_ocl_buffers_from_resolved_inputs_any(
         &self,
         queue: &Queue,
@@ -500,6 +516,17 @@ impl KernelTensorOps {
                     .max()
                     .ok_or_else(|| PyValueError::new_err("No inputs"))?;
 
+                if matches!(
+                    self.kernel_type,
+                    KernelType::Predefined(PredefinedKernel::VecPow)
+                ) {
+                    let lengths = input_ocl_buffers
+                        .iter()
+                        .map(Buffer::len)
+                        .collect::<Vec<_>>();
+                    self.validate_vec_pow_lengths(&lengths, inferred)?;
+                }
+
                 // Elementwise kernels support scalar broadcasting (len 1) via
                 // passing the input buffer lengths as scalar args.
                 if matches!(
@@ -631,6 +658,14 @@ impl KernelTensorOps {
 
                 if matches!(
                     self.kernel_type,
+                    KernelType::Predefined(PredefinedKernel::VecPow)
+                ) {
+                    let lengths = buffer_inputs.iter().map(Vec::len).collect::<Vec<_>>();
+                    self.validate_vec_pow_lengths(&lengths, inferred)?;
+                }
+
+                if matches!(
+                    self.kernel_type,
                     KernelType::Predefined(PredefinedKernel::VecAdd)
                         | KernelType::Predefined(PredefinedKernel::VecSub)
                         | KernelType::Predefined(PredefinedKernel::VecElementMul)
@@ -690,10 +725,7 @@ impl KernelTensorOps {
                     | KernelType::Predefined(PredefinedKernel::VecPow)
             ) && vec_data.len() == 1;
 
-            if !is_reduce_input
-                && !is_elementwise_scalar
-                && vec_data.len() != work_size_dims
-            {
+            if !is_reduce_input && !is_elementwise_scalar && vec_data.len() != work_size_dims {
                 return Err(PyValueError::new_err(format!(
                     "Kernel {}: Input vector {} length mismatch: expected {}, got {}.",
                     self.kernel_id,
