@@ -160,7 +160,7 @@ if __name__ == "__main__":
         test_labels,
     )
 
-    BATCH_SIZE = 256
+    BATCH_SIZE = 1024
     N_EPOCHS = 100
 
     model = MNISTModel(
@@ -173,7 +173,7 @@ if __name__ == "__main__":
     init_model_params(model, seed=42)
 
     model.train()
-    optim = AdamWDevice(model.get_weights(), lr=2e-4)
+    optim = AdamWDevice(model.get_weights(), lr=2e-4, weight_decay=0.01)
 
     # Helper to create fixed-size batches (graph uses a fixed batch_size)
     def _one_hot_labels(labels: list[int], num_classes: int = 10) -> list[list[float]]:

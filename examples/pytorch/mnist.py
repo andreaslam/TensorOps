@@ -129,10 +129,14 @@ if __name__ == "__main__":
     N_EPOCHS = 100
 
     dataset = TensorDataset(X_train, y_train)
-    dataloader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=True)
+    # The TensorOps graph has a fixed batch shape, so both examples drop the
+    # incomplete final training batch.
+    dataloader = DataLoader(
+        dataset, batch_size=BATCH_SIZE, shuffle=True, drop_last=True
+    )
 
     loss_fn = torch.nn.CrossEntropyLoss()
-    optimiser = optim.AdamW(model.parameters(), lr=2e-4)
+    optimiser = optim.AdamW(model.parameters(), lr=2e-4, weight_decay=0.01)
 
     dataset_size = len(dataloader.dataset)
 

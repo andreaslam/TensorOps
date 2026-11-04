@@ -50,13 +50,22 @@ maturin develop --release
 
 ### macOS (MLX backend)
 
-Install the MLX extra and select the MLX runtime:
+Install the test dependencies and MLX using the optional dependencies. Python 3.11–3.13
+is recommended because MLX publishes wheels for those supported CPython versions:
 
 ```
-pip install .[mac]
+python -m pip install -e '.[test,mac]'
 ```
 
-Then either set the environment variable or select the device explicitly:
+Build/install the native package into the same environment, then run the documented gates:
+
+```
+python -m maturin develop --release --manifest-path tensorops/Cargo.toml
+python -m pytest -q test_suite.py
+python -m pytest -q tensorops/utils/test_engine.py
+```
+
+The backend is selected automatically on macOS. To select it explicitly:
 
 ```
 TENSOROPS_BACKEND=mlx

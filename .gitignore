@@ -221,3 +221,5 @@ notes
 Scripts
 vendor
 *.pyc
+.goals/
+.goal-venv/
