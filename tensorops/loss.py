@@ -197,6 +197,7 @@ class CrossEntropyLoss(Loss):
                 target_one_hot = Tensor(
                     [[0.0] * num_classes for _ in range(batch_size)],
                     requires_grad=False,
+                    device=logits.device,
                 )
             else:
                 # Real data: convert class indices to one-hot
@@ -214,19 +215,19 @@ class CrossEntropyLoss(Loss):
                     row[idx] = 1.0
                     one_hot_rows.append(row)
 
-                target_one_hot = Tensor(one_hot_rows, requires_grad=False)
+                target_one_hot = Tensor(
+                    one_hot_rows, requires_grad=False, device=logits.device
+                )
                 target_one_hot.shape = (batch_size, num_classes)
 
-        # Use the built-in stable softmax and take log to obtain log-probabilities
         probs = logits.softmax(axis=1)
-        # Add epsilon to prevent log(0) producing -inf
-        eps = Tensor(1e-15, requires_grad=False)
+        eps = Tensor(1e-15, requires_grad=False, device=logits.device)
         log_probs = (probs + eps).log()
 
         per_sample = (target_one_hot * log_probs).sum(axis=1) * Tensor(
-            -1.0, requires_grad=False
+            -1.0, requires_grad=False, device=logits.device
         )
         self.loss_value = per_sample.sum(axis=0) / Tensor(
-            float(batch_size), requires_grad=False
+            float(batch_size), requires_grad=False, device=logits.device
         )
         return self.loss_value

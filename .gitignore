@@ -223,3 +223,4 @@ vendor
 *.pyc
 .goals/
 .goal-venv/
+/hidden/

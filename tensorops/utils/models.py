@@ -71,8 +71,10 @@ class SequentialModel(Model):
     This assumes that each layer is used sequentially without additional set-up for the forward pass.
     """
 
-    def __init__(self, loss_criterion: Loss, seed=None, *, batch_size: int = 1) -> None:
-        super().__init__(loss_criterion, seed, batch_size=batch_size)
+    def __init__(
+        self, loss_criterion: Loss, seed=None, *, batch_size: int = 1, device=None
+    ) -> None:
+        super().__init__(loss_criterion, seed, batch_size=batch_size, device=device)
 
     def forward(self, model_inputs: list[Tensor]) -> list[Tensor]:  # type: ignore
         assert self.model_input_layer and self.model_input_layer.layer_input_tensors, (

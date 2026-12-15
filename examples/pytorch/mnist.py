@@ -8,6 +8,8 @@
 import os
 import struct
 import gzip
+import json
+import sys
 from urllib.request import urlretrieve
 import random
 import torch
@@ -42,9 +44,9 @@ def extract_images(filepath):
     """Extract images from the .gz file and return them as a list of lists."""
     with gzip.open(filepath, "rb") as f:
         magic_number, num_images, rows, cols = struct.unpack(">IIII", f.read(16))
-        assert (
-            magic_number == 2051
-        ), f"Invalid magic number {magic_number} in image file."
+        assert magic_number == 2051, (
+            f"Invalid magic number {magic_number} in image file."
+        )
 
         images = []
         for _ in range(num_images):
@@ -57,9 +59,9 @@ def extract_labels(filepath):
     """Extract labels from the .gz file and return them as a list."""
     with gzip.open(filepath, "rb") as f:
         magic_number, num_labels = struct.unpack(">II", f.read(8))
-        assert (
-            magic_number == 2049
-        ), f"Invalid magic number {magic_number} in label file."
+        assert magic_number == 2049, (
+            f"Invalid magic number {magic_number} in label file."
+        )
 
         labels = list(f.read(num_labels))
         return labels
@@ -84,12 +86,16 @@ def load_mnist():
 
 class MNISTModel(nn.Module):
     def __init__(
-        self, num_hidden_layers, num_hidden_nodes, activation_function=nn.LeakyReLU()
+        self,
+        num_hidden_layers,
+        num_hidden_nodes,
+        activation_function=nn.LeakyReLU(),
+        input_features=784,
     ):
         super(MNISTModel, self).__init__()
         self.layers = nn.ModuleList()
         self.num_hidden_layers = num_hidden_layers
-        input_layer = nn.Linear(784, num_hidden_nodes)
+        input_layer = nn.Linear(input_features, num_hidden_nodes)
         init_network_params(input_layer)
         self.layers.append(input_layer)
         for _ in range(self.num_hidden_layers):
@@ -107,7 +113,57 @@ class MNISTModel(nn.Module):
         return x
 
 
+def run_smoke_test():
+    """Run a deterministic two-sample training step without downloading MNIST."""
+    torch.manual_seed(0)
+    random.seed(42)
+    x = torch.tensor(
+        [
+            [(i + 1) / (8.0 * 1000.0) for i in range(8)],
+            [(8 - i) / (8.0 * 1000.0) for i in range(8)],
+        ],
+        dtype=torch.float32,
+    )
+    y = torch.tensor([2, 7], dtype=torch.int64)
+    model = MNISTModel(1, 4, input_features=8).float()
+    optimiser = optim.AdamW(model.parameters(), lr=2e-4, weight_decay=0.01)
+
+    logits = model(x)
+    loss_before = nn.CrossEntropyLoss()(logits, y)
+    parameter_sum_before = sum(
+        parameter.detach().sum().item() for parameter in model.parameters()
+    )
+    optimiser.zero_grad()
+    loss_before.backward()
+    grad_norm = max(
+        parameter.grad.abs().max().item()
+        for parameter in model.parameters()
+        if parameter.grad is not None
+    )
+    optimiser.step()
+    loss_after = nn.CrossEntropyLoss()(model(x), y)
+    print(
+        json.dumps(
+            {
+                "loss_before": loss_before.item(),
+                "grad_max": grad_norm,
+                "loss_after": loss_after.item(),
+                "logits": logits[0].detach().tolist(),
+                "parameter_sum_before": parameter_sum_before,
+                "parameter_sum": sum(
+                    parameter.detach().sum().item() for parameter in model.parameters()
+                ),
+            },
+            sort_keys=True,
+        )
+    )
+
+
 if __name__ == "__main__":
+    if "--smoke" in sys.argv:
+        run_smoke_test()
+        raise SystemExit
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     random.seed(42)
     (train_images, train_labels), (test_images, test_labels) = load_mnist()

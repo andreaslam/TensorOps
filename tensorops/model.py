@@ -32,9 +32,14 @@ class Model(ABC):
     """
 
     def __init__(
-        self, loss_criterion: Loss, seed: int | None = None, *, batch_size: int = 1
+        self,
+        loss_criterion: Loss,
+        seed: int | None = None,
+        *,
+        batch_size: int = 1,
+        device=None,
     ) -> None:
-        self.context = TensorContext()
+        self.context = TensorContext(device=device)
         self.model_layers = []
         self.targets: Tensor | None = None
         self.weights: list[Tensor] = []
@@ -47,7 +52,7 @@ class Model(ABC):
         with self.context:
             self.loss_criterion = loss_criterion
             # Placeholder to keep the attribute type-stable; replaced in add_layer().
-            self.targets = Tensor([[0.0]])
+            self.targets = Tensor([[0.0]], device=self.context.device)
 
     @abstractmethod
     def forward(self, model_inputs: Union[Tensor, Tensor]) -> Union[Tensor, Tensor]:
@@ -103,6 +108,7 @@ class Model(ABC):
             self._prev_layer = Tensor(
                 [[0.0] * num_input_tensors for _ in range(self.batch_size)],
                 requires_grad=False,
+                device=self.context.device,
             )
         new_layer = Layer(
             self.context,
@@ -111,6 +117,7 @@ class Model(ABC):
             activation_function,
             seed=self.seed,
             layer_input_tensors=self._prev_layer,  # type: ignore
+            device=self.context.device,
         )
         self._prev_layer = new_layer.layer_output  # type: ignore
         if not self.model_input_layer:
@@ -124,6 +131,7 @@ class Model(ABC):
                 for _ in range(self.batch_size)
             ],
             requires_grad=False,
+            device=self.context.device,
         )
         self.weights.append(new_layer.output_weights)
         self.weights.append(new_layer.output_bias)
@@ -250,8 +258,10 @@ class Layer:
         layer_input_tensors: Tensor | None = None,
         output_weights: Tensor | None = None,
         output_bias: Tensor | None = None,
+        device=None,
     ):
         self.context = context
+        device = device or context.device
         self.num_input_tensors = num_input_tensors
         self.num_output_tensors = num_output_tensors
         if layer_input_tensors is not None:
@@ -263,11 +273,12 @@ class Layer:
                 self.layer_input_tensors = Tensor(
                     [[0.0] * num_input_tensors],
                     requires_grad=False,
+                    device=device,
                 )
             else:
                 self.layer_input_tensors = layer_input_tensors
         else:
-            self.layer_input_tensors = Tensor([[0.0] * num_input_tensors])
+            self.layer_input_tensors = Tensor([[0.0] * num_input_tensors], device=device)
         self.activation_function = activation_function
         self.seed = seed
         if self.seed:
@@ -287,7 +298,8 @@ class Layer:
                 [
                     random.uniform(-limit, limit)
                     for _ in range(num_input_tensors * num_output_tensors)
-                ]
+                ],
+                device=device,
             )
             output_weights = output_weights.reshape(
                 (num_input_tensors, num_output_tensors)
@@ -298,7 +310,9 @@ class Layer:
             )
         else:
             # Bias is stored as (1, out) and expanded to (batch, out) when used.
-            output_bias = Tensor([[0.0 for _ in range(self.num_output_tensors)]])
+            output_bias = Tensor(
+                [[0.0 for _ in range(self.num_output_tensors)]], device=device
+            )
         # Mark parameters as weights and ensure gradients are tracked
         output_weights.weight = True
         output_weights.requires_grad = True

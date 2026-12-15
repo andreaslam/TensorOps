@@ -2,9 +2,11 @@
 # This code is to be used as comparison with examples/pytorch/mnist.py
 
 import gzip
+import json
 import os
 import random
 import struct
+import sys
 from urllib.request import urlretrieve
 
 # Device optimizer requires DirectInput caching for all params (including biases).
@@ -12,9 +14,10 @@ os.environ.setdefault("TENSOROPS_DIRECT_INPUT_CACHE", "1")
 os.environ.setdefault("TENSOROPS_DIRECT_INPUT_CACHE_MIN_LEN", "1")
 
 from tensorops.loss import CrossEntropyLoss
-from tensorops.optim import AdamWDevice
+from tensorops.optim import AdamW, AdamWDevice
 from tensorops.tensor import LeakyReLU, Tensor
 from tensorops.utils.models import SequentialModel
+from tensorops.device import TensorOpsDevice
 
 MNIST_URLS = {
     "train_images": "https://ossci-datasets.s3.amazonaws.com/mnist/train-images-idx3-ubyte.gz",
@@ -117,12 +120,16 @@ class MNISTModel(SequentialModel):
         activation_function=LeakyReLU,
         *,
         batch_size: int = 1,
+        device=None,
+        input_features: int = 784,
     ) -> None:
-        super().__init__(loss_criterion, None, batch_size=batch_size)
+        super().__init__(
+            loss_criterion, None, batch_size=batch_size, device=device
+        )
         self.activation_function = activation_function
         self.num_hidden_layers = num_hidden_layers
         with self.context:
-            self.add_layer(784, num_hidden_nodes, self.activation_function)
+            self.add_layer(input_features, num_hidden_nodes, self.activation_function)
             for _ in range(self.num_hidden_layers):
                 self.add_layer(
                     num_hidden_nodes, num_hidden_nodes, self.activation_function
@@ -146,7 +153,79 @@ class MNISTModel(SequentialModel):
             return self.model_output_layer.layer_output
 
 
+def run_smoke_test(device):
+    """Run a deterministic two-sample training step without downloading MNIST."""
+    random.seed(42)
+    x = [
+        [(i + 1) / (8.0 * 1000.0) for i in range(8)],
+        [(8 - i) / (8.0 * 1000.0) for i in range(8)],
+    ]
+    y = [[0.0] * 10, [0.0] * 10]
+    y[0][2] = 1.0
+    y[1][7] = 1.0
+    model = MNISTModel(
+        1,
+        4,
+        CrossEntropyLoss(),
+        batch_size=2,
+        activation_function=LeakyReLU,
+        device=device,
+        input_features=8,
+    )
+    init_model_params(model, seed=42)
+    model.train()
+    optimiser = AdamW(model.get_weights(), lr=2e-4, weight_decay=0.01)
+    inputs = model.model_input_layer.layer_input_tensors
+    targets = model.targets
+    inputs.values = x
+    targets.values = y
+    model.context.forward(recompute=True)
+    loss_before = model.loss.item()
+    logits_before = list(model.model_output_layer.layer_output.flat[:10])
+    parameter_sum_before = sum(
+        sum(float(value) for value in parameter.flat) for parameter in model.get_weights()
+    )
+    model.zero_grad()
+    model.backward()
+    grad_max = max(
+        max(abs(float(value)) for value in parameter.grads.flat)
+        for parameter in model.get_weights()
+        if parameter.grads is not None
+    )
+    optimiser.step()
+    model.context.forward(recompute=True)
+    loss_after = model.loss.item()
+    parameter_sum = sum(
+        sum(float(value) for value in parameter.flat) for parameter in model.get_weights()
+    )
+    print(
+        json.dumps(
+            {
+                "loss_before": loss_before,
+                "grad_max": grad_max,
+                "loss_after": loss_after,
+                "parameter_sum": parameter_sum,
+                "logits": logits_before,
+                "parameter_sum_before": parameter_sum_before,
+                "device": device.value,
+            },
+            sort_keys=True,
+        )
+    )
+
+
 if __name__ == "__main__":
+    if "--smoke" in sys.argv:
+        backend = os.getenv("TENSOROPS_SMOKE_DEVICE", "mlx").lower()
+        if backend == "cpu":
+            smoke_device = TensorOpsDevice.CPU
+        elif backend == "mlx":
+            smoke_device = TensorOpsDevice.APPLE
+        else:
+            raise ValueError("TENSOROPS_SMOKE_DEVICE must be 'mlx' or 'cpu'")
+        run_smoke_test(smoke_device)
+        raise SystemExit
+
     random.seed(42)
     (train_images, train_labels), (test_images, test_labels) = load_mnist()
 
