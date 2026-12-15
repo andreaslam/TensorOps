@@ -6,5 +6,7 @@
 pub mod dtype;
 pub mod error;
 pub mod graph;
+pub mod interp;
+pub mod scalar_ops;
 #[doc(hidden)]
 pub mod testing;
