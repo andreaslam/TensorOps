@@ -1,0 +1,18 @@
+[package]
+name = "tensorops_core"
+version = "0.1.0"
+edition = "2021"
+description = "A small tensor compiler: primitive graph, fusion, and generated C"
+
+[lib]
+name = "tensorops_core"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Only maturin turns this on. `cargo test` runs without it, because it does not link Python.
+python = ["dep:pyo3", "pyo3/extension-module"]
+
+[dependencies]
+libloading = "0.8"
+pyo3 = { version = "0.24", optional = true }
+sha2 = "0.10"
