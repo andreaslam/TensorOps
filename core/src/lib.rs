@@ -7,6 +7,7 @@ pub mod autograd;
 pub mod dtype;
 pub mod error;
 pub mod graph;
+pub mod index;
 pub mod interp;
 #[cfg(feature = "python")]
 mod python;

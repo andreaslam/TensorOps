@@ -36,3 +36,16 @@ pub fn layer(g: &mut Graph, x: NodeId, w: NodeId, b: NodeId) -> Result<NodeId> {
     let scaled = g.binary(BinaryOp::Mul, t, slope)?;
     g.where_(positive, t, scaled)
 }
+
+/// A small random number generator, so that tests need no extra packages and always repeat exactly.
+pub struct Rng(pub u64);
+
+impl Rng {
+    /// A number in `0..below`. The seed must not be 0.
+    pub fn next(&mut self, below: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        ((self.0 >> 16) % below as u64) as usize
+    }
+}
