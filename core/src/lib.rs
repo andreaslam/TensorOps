@@ -12,6 +12,7 @@ pub mod interp;
 #[cfg(feature = "python")]
 mod python;
 pub mod scalar_ops;
+pub mod schedule;
 pub mod simplify;
 #[doc(hidden)]
 pub mod testing;
