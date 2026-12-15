@@ -7,6 +7,8 @@ pub mod dtype;
 pub mod error;
 pub mod graph;
 pub mod interp;
+#[cfg(feature = "python")]
+mod python;
 pub mod scalar_ops;
 #[doc(hidden)]
 pub mod testing;
