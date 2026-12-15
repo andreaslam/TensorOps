@@ -128,6 +128,17 @@ impl Graph {
         Ok(id)
     }
 
+    /// The same operation on other inputs. They must match the old ones in shape and type.
+    pub(crate) fn with_inputs(&mut self, id: NodeId, src: Vec<NodeId>) -> Result<NodeId> {
+        let old = self.node(id).clone();
+        debug_assert!(old.src.len() == src.len());
+        debug_assert!(old.src.iter().zip(&src).all(|(&a, &b)| {
+            let (a, b) = (self.node(a), self.node(b));
+            a.shape == b.shape && a.dtype == b.dtype
+        }));
+        self.push(old.op, src, old.dtype, old.shape)
+    }
+
     /// A new buffer. Each call returns a different one.
     pub fn buffer(&mut self, shape: &[usize], dtype: DType) -> Result<NodeId> {
         let slot = self.next_slot;
