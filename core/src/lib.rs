@@ -4,6 +4,8 @@
 //! graph into a few fused kernels, and a device runs them.
 
 pub mod autograd;
+pub mod codegen;
+pub mod device;
 pub mod dtype;
 pub mod error;
 pub mod graph;

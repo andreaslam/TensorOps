@@ -1,0 +1,327 @@
+//! Printing loop nests as C.
+//!
+//! Each value gets its own line and its own variable, so a value used twice is computed once and the
+//! output can be read from top to bottom. The arithmetic must match `scalar_ops` exactly.
+
+use crate::dtype::{DType, Scalar};
+use crate::graph::{BinaryOp, ReduceOp, UnaryOp};
+use crate::index::InRange;
+use crate::lower::{Expr, ExprRef, LoopNest, LoopVar};
+use std::collections::HashMap;
+use std::fmt::Write;
+use std::rc::Rc;
+
+/// What a kernel returns when an index given to `Gather` is out of range.
+pub const BAD_INDEX: i32 = 1;
+/// What a kernel returns after an integer division by zero.
+pub const DIVIDED_BY_ZERO: i32 = 2;
+
+/// Small functions for the places where C's own rules differ from ours. Only those a program uses
+/// are printed.
+const HELPERS: [(&str, &str); 11] = [
+    // nan wins from either side.
+    ("max_f32", "float max_f32(float a, float b) { return a != a || a > b ? a : b; }"),
+    ("max_i32", "int32_t max_i32(int32_t a, int32_t b) { return a > b ? a : b; }"),
+    ("max_u32", "uint32_t max_u32(uint32_t a, uint32_t b) { return a > b ? a : b; }"),
+    ("max_i64", "int64_t max_i64(int64_t a, int64_t b) { return a > b ? a : b; }"),
+    // The smallest integer divided by -1 does not fit, and stops the program on some processors.
+    ("div_i32", "int32_t div_i32(int32_t a, int32_t b) { return b == -1 ? 0 - a : a / b; }"),
+    ("div_i64", "int64_t div_i64(int64_t a, int64_t b) { return b == -1 ? 0 - a : a / b; }"),
+    ("mod_i32", "int32_t mod_i32(int32_t a, int32_t b) { return b == -1 ? 0 : a % b; }"),
+    ("mod_i64", "int64_t mod_i64(int64_t a, int64_t b) { return b == -1 ? 0 : a % b; }"),
+    // Out of range gives the nearest integer, and nan gives 0.
+    (
+        "f32_to_i32",
+        "int32_t f32_to_i32(float x) {
+    return x != x ? 0 : x >= 0x1p31f ? INT32_MAX : x <= -0x1p31f ? INT32_MIN : (int32_t)x;
+}",
+    ),
+    (
+        "f32_to_u32",
+        "uint32_t f32_to_u32(float x) {
+    return !(x > 0) ? 0 : x >= 0x1p32f ? UINT32_MAX : (uint32_t)x;
+}",
+    ),
+    (
+        "f32_to_i64",
+        "int64_t f32_to_i64(float x) {
+    return x != x ? 0 : x >= 0x1p63f ? INT64_MAX : x <= -0x1p63f ? INT64_MIN : (int64_t)x;
+}",
+    ),
+];
+
+/// One C file holding a function for each kernel: `int32_t NAME(void *const *b)`. `b` is the
+/// program's list of buffers, and the result is 0 or one of the codes above.
+pub fn c_source(nests: &[LoopNest]) -> String {
+    let kernels: Vec<String> = nests.iter().map(kernel).collect();
+    let mut out = String::from("#include <math.h>\n#include <stdint.h>\n");
+    for (name, text) in HELPERS {
+        if kernels.iter().any(|k| k.contains(&format!("{name}("))) {
+            write!(out, "\nstatic inline {text}\n").unwrap();
+        }
+    }
+    for k in kernels {
+        write!(out, "\n{k}").unwrap();
+    }
+    out
+}
+
+fn c_type(dtype: DType) -> &'static str {
+    match dtype {
+        DType::F32 => "float",
+        DType::I32 => "int32_t",
+        DType::U32 => "uint32_t",
+        DType::I64 => "int64_t",
+        DType::Bool => "uint8_t",
+    }
+}
+
+fn literal(v: Scalar) -> String {
+    match v {
+        Scalar::F32(v) if v.is_nan() => "NAN".into(),
+        Scalar::F32(v) if v.is_infinite() => if v > 0.0 { "INFINITY" } else { "-INFINITY" }.into(),
+        // Rust prints the shortest text that reads back as the same number.
+        Scalar::F32(v) => format!("{v:?}f"),
+        // C reads a minus sign and a number separately, and these numbers do not fit on their own.
+        Scalar::I32(i32::MIN) => "INT32_MIN".into(),
+        Scalar::I64(i64::MIN) => "INT64_MIN".into(),
+        Scalar::I32(v) => v.to_string(),
+        Scalar::I64(v) => format!("{v}ll"),
+        Scalar::U32(v) => format!("{v}u"),
+        Scalar::Bool(v) => (v as u8).to_string(),
+    }
+}
+
+fn kernel(nest: &LoopNest) -> String {
+    let mut p = Printer { text: String::new(), depth: 1, next: 0, scopes: vec![HashMap::new()] };
+    for (i, buf) in nest.bufs.iter().enumerate() {
+        let (ty, slot) = (c_type(buf.dtype), buf.slot);
+        match i {
+            // `restrict` promises that nothing else points at the output, so stores cannot change inputs.
+            0 => p.line(&format!("{ty} *restrict out = b[{slot}];")),
+            _ => p.line(&format!("const {ty} *in{i} = b[{slot}];")),
+        }
+    }
+    p.open_loops(&nest.loops);
+    if let Some(r) = &nest.reduce {
+        let dtype = r.start.dtype();
+        p.line(&format!("{} acc = {};", c_type(dtype), literal(r.start)));
+        p.open_loops(&r.loops);
+        p.scopes.push(HashMap::new());
+        let x = p.value(&r.value);
+        let next = match r.op {
+            ReduceOp::Sum => format!("acc + {x}"),
+            ReduceOp::Prod => format!("acc * {x}"),
+            ReduceOp::Max => format!("max_{}(acc, {x})", dtype.name()),
+        };
+        p.line(&format!("acc = {next};"));
+        p.scopes.pop();
+        p.close(r.loops.len());
+    }
+    let value = p.value(&nest.value);
+    p.line(&format!("out[{}] = {value};", nest.store_at));
+    p.close(nest.loops.len());
+    p.line("return 0;");
+    format!("int32_t {}(void *const *b) {{\n{}}}\n", nest.name, p.text)
+}
+
+struct Printer {
+    text: String,
+    depth: usize,
+    /// Number of the next variable.
+    next: usize,
+    /// The variable holding each value printed so far, one map for each pair of braces that limits
+    /// where its variables can be used.
+    scopes: Vec<HashMap<*const Expr, String>>,
+}
+
+impl Printer {
+    fn line(&mut self, s: &str) {
+        writeln!(self.text, "{:indent$}{s}", "", indent = self.depth * 4).unwrap();
+    }
+
+    fn open_loops(&mut self, loops: &[LoopVar]) {
+        for LoopVar { id, size } in loops {
+            self.line(&format!("for (int64_t v{id} = 0; v{id} < {size}; v{id}++) {{"));
+            self.depth += 1;
+        }
+    }
+
+    fn close(&mut self, braces: usize) {
+        for _ in 0..braces {
+            self.depth -= 1;
+            self.line("}");
+        }
+    }
+
+    fn new_name(&mut self) -> String {
+        self.next += 1;
+        format!("t{}", self.next - 1)
+    }
+
+    /// Prints whatever is needed to compute `e`, and returns the variable or constant holding it.
+    fn value(&mut self, e: &ExprRef) -> String {
+        let key = Rc::as_ptr(e);
+        if let Some(name) = self.scopes.iter().rev().find_map(|s| s.get(&key)) {
+            return name.clone();
+        }
+        let ty = c_type(e.dtype());
+        let text = match &**e {
+            Expr::Const(v) => return literal(*v),
+            Expr::Acc(_) => return "acc".into(),
+            Expr::Index(at, _) => format!("({ty})({at})"),
+            Expr::Load { buf, at, .. } => format!("in{buf}[{at}]"),
+            Expr::Cast(to, a) => {
+                let x = self.value(a);
+                match (a.dtype(), to) {
+                    (DType::F32, DType::I32 | DType::U32 | DType::I64) => {
+                        format!("f32_to_{}({x})", to.name())
+                    }
+                    (_, DType::Bool) => format!("{x} != 0"),
+                    _ => format!("({ty}){x}"),
+                }
+            }
+            Expr::Unary(op, a) => {
+                let x = self.value(a);
+                match op {
+                    UnaryOp::Exp => format!("expf({x})"),
+                    UnaryOp::Log => format!("logf({x})"),
+                    UnaryOp::Sin => format!("sinf({x})"),
+                    UnaryOp::Sqrt => format!("sqrtf({x})"),
+                    UnaryOp::Recip => format!("1.0f / {x}"),
+                    UnaryOp::Trunc => format!("truncf({x})"),
+                }
+            }
+            Expr::Binary(op, a, b) => {
+                let (x, y) = (self.value(a), self.value(b));
+                self.binary(*op, a.dtype(), &x, &y)
+            }
+            Expr::Where(c, a, b) => {
+                let (c, x, y) = (self.value(c), self.value(a), self.value(b));
+                format!("{c} ? {x} : {y}")
+            }
+            Expr::Gate { valid, value } => {
+                let name = self.new_name();
+                self.line(&format!("{ty} {name} = 0;"));
+                let checks: Vec<String> = valid.iter().map(check).collect();
+                self.line(&format!("if ({}) {{", checks.join(" && ")));
+                self.depth += 1;
+                self.scopes.push(HashMap::new());
+                let x = self.value(value);
+                self.line(&format!("{name} = {x};"));
+                self.scopes.pop();
+                self.close(1);
+                return self.remember(key, name);
+            }
+            Expr::Gather { var, size, index, value } => {
+                let i = self.value(index);
+                self.line(&format!("const int64_t v{var} = {i};"));
+                self.line(&format!("if (v{var} < 0 || v{var} >= {size}) return {BAD_INDEX};"));
+                let x = self.value(value);
+                return self.remember(key, x);
+            }
+        };
+        let name = self.new_name();
+        self.line(&format!("const {ty} {name} = {text};"));
+        self.remember(key, name)
+    }
+
+    fn remember(&mut self, key: *const Expr, name: String) -> String {
+        self.scopes.last_mut().expect("there is always one scope").insert(key, name.clone());
+        name
+    }
+
+    fn binary(&mut self, op: BinaryOp, dtype: DType, x: &str, y: &str) -> String {
+        match op {
+            BinaryOp::Add => format!("{x} + {y}"),
+            BinaryOp::Mul => format!("{x} * {y}"),
+            BinaryOp::Max => format!("max_{}({x}, {y})", dtype.name()),
+            BinaryOp::Lt => format!("{x} < {y}"),
+            BinaryOp::Ne => format!("{x} != {y}"),
+            BinaryOp::And => format!("{x} & {y}"),
+            BinaryOp::Or => format!("{x} | {y}"),
+            BinaryOp::Xor => format!("{x} ^ {y}"),
+            BinaryOp::IDiv | BinaryOp::Mod => {
+                self.line(&format!("if ({y} == 0) return {DIVIDED_BY_ZERO};"));
+                let (name, sign) = if op == BinaryOp::IDiv { ("div", "/") } else { ("mod", "%") };
+                match dtype {
+                    DType::U32 => format!("{x} {sign} {y}"),
+                    _ => format!("{name}_{}({x}, {y})", dtype.name()),
+                }
+            }
+        }
+    }
+}
+
+/// A range check, without the sides that always hold.
+fn check(r: &InRange) -> String {
+    let (lo, hi) = r.idx.bounds();
+    let mut sides = vec![];
+    if lo < r.lo {
+        sides.push(format!("{} >= {}", r.idx, r.lo));
+    }
+    if hi >= r.hi {
+        sides.push(format!("{} < {}", r.idx, r.hi));
+    }
+    if sides.is_empty() {
+        return "1".into();
+    }
+    sides.join(" && ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::{Graph, NodeId};
+    use crate::lower::lower;
+    use crate::schedule::schedule;
+    use crate::testing::layer;
+
+    fn source(g: &Graph, target: NodeId) -> String {
+        let s = schedule(g, &[target], true).unwrap();
+        let slot = |n: NodeId| n.0 as usize;
+        c_source(&s.kernels.iter().map(|k| lower(g, k, "k0", slot(k.root), &slot)).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn a_layer_reads_like_hand_written_c() {
+        let mut g = Graph::new();
+        let x = g.buffer(&[8, 6], DType::F32).unwrap();
+        let w = g.buffer(&[6, 5], DType::F32).unwrap();
+        let b = g.buffer(&[5], DType::F32).unwrap();
+        let y = layer(&mut g, x, w, b).unwrap();
+        let c = source(&g, y);
+        for line in [
+            "int32_t k0(void *const *b) {",
+            "for (int64_t v0 = 0; v0 < 8; v0++) {",
+            "float acc = -0.0f;",
+            "for (int64_t v2 = 0; v2 < 6; v2++) {",
+            "out[5*v0 + v1] = ",
+        ] {
+            assert!(c.contains(line), "no {line:?} in:\n{c}");
+        }
+        // Only the helpers a kernel uses are printed, and a layer uses none.
+        assert!(!c.contains("static inline"), "{c}");
+    }
+
+    #[test]
+    fn forty_doublings_stay_small() {
+        let mut g = Graph::new();
+        let x = g.buffer(&[4], DType::F32).unwrap();
+        let y = (0..40).fold(x, |x, _| g.binary(BinaryOp::Add, x, x).unwrap());
+        assert!(source(&g, y).lines().count() < 100);
+    }
+
+    #[test]
+    fn values_made_inside_a_check_are_not_used_outside_it() {
+        // x is read inside the padding check, and again outside at the same index.
+        let mut g = Graph::new();
+        let x = g.buffer(&[1], DType::F32).unwrap();
+        let wide = g.expand(x, &[3]).unwrap();
+        let padded = g.pad(wide, &[(1, 0)]).unwrap();
+        let plain = g.expand(x, &[4]).unwrap();
+        let y = g.binary(BinaryOp::Add, padded, plain).unwrap();
+        let c = source(&g, y);
+        assert_eq!(c.matches("= in1[0];").count(), 2, "{c}");
+    }
+}
