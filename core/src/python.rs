@@ -2,6 +2,7 @@
 //!
 //! Python refers to nodes by number. Every call into the compiler goes through `guard`.
 
+use crate::autograd;
 use crate::dtype::{DType, Scalar};
 use crate::error::{guard, Error, Result};
 use crate::graph::{BinaryOp, Graph, NodeId, Op, ReduceOp, UnaryOp};
@@ -177,6 +178,15 @@ impl PyGraph {
 
     fn dtype(&self, node: i64) -> PyResult<&'static str> {
         Ok(guard(|| Ok(self.graph.node(self.id(node)?).dtype.name()))?)
+    }
+
+    /// Adds nodes for the gradient of `loss` with respect to each node in `wrt`.
+    fn grad(&mut self, loss: i64, wrt: Vec<i64>) -> PyResult<Vec<u32>> {
+        let grads = guard(|| {
+            let (loss, wrt) = (self.id(loss)?, self.ids(&wrt)?);
+            autograd::grad(&mut self.graph, loss, &wrt)
+        })?;
+        Ok(grads.iter().map(|id| id.0).collect())
     }
 
     /// Computes the targets. Returns their bytes, and the new value of every assigned buffer.
