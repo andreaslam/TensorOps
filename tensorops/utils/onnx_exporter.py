@@ -133,6 +133,12 @@ class _Exporter:
             if t.is_op:
                 self.names[t] = self.new_name("val")
             else:
+                if t.node.op == "Detach":
+                    # As a constant, the file would give the same answer for every input.
+                    raise NotImplementedError(
+                        "ONNX export cannot see what a detached tensor was computed from; "
+                        "call detach() inside a TensorContext"
+                    )
                 prefix = "param" if t.weight else "const"
                 # ascontiguousarray gives every array at least one axis, so put the shape back.
                 self.names[t] = self.constant(prefix, t.values)
@@ -258,9 +264,11 @@ class ImportedOnnxModel:
             given = list(zip(self.inputs, inputs))
         for tensor, x in given:
             _give(tensor, x)
+        self.context.forward()
+        outputs = [t._result_now() for t in self.outputs]
         if execute:
-            self.context.forward()
-        return self.outputs[0] if len(self.outputs) == 1 else self.outputs
+            lazy.realise([t.node for t in outputs])
+        return outputs[0] if len(outputs) == 1 else outputs
 
 
 class _Importer:

@@ -168,3 +168,18 @@ else:
 """
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
+
+
+def test_imported_results_stay_and_are_never_stale():
+    model = import_onnx(make([helper.make_node("Exp", ["x"], ["y"])]))
+    shape = model.inputs[0].shape
+    first = model(np.zeros(shape), execute=False)
+    second = model(np.ones(shape), execute=False)
+    np.testing.assert_allclose(first.values, np.ones(shape))
+    np.testing.assert_allclose(second.values, np.full(shape, np.e), rtol=1e-6)
+
+
+def test_a_detached_result_is_not_exported_as_a_constant():
+    x = Tensor([1.0, 2.0])
+    with pytest.raises(NotImplementedError, match="detach"):
+        export_onnx((x * 2).detach() + x, inputs=x)

@@ -8,7 +8,7 @@ from abc import ABC, abstractmethod
 import numpy as np
 
 from .lazy import ShapeError, apply, const
-from .tensor import OP, Tensor, UnaryOP
+from .tensor import OP, StopGrad, Tensor, UnaryOP
 
 
 class Loss(ABC):
@@ -116,7 +116,7 @@ class CrossEntropyLoss(Loss):
             target = _OneHot(target, numbers)
         # Taking off the largest keeps exp from overflowing. Working with logs all the way keeps very
         # unlikely classes from becoming log(0).
-        shifted = logits - logits.max(-1, keepdims=True).detach()
+        shifted = logits - StopGrad(logits.max(-1, keepdims=True))
         log_total = shifted.exp().sum(-1).log().unsqueeze(-1)
         each = target * (shifted - log_total)
         self.loss_value = each.sum() / -(len(logits) // max(classes, 1))

@@ -16,12 +16,12 @@ import numpy as np
 
 from .lazy import ShapeError
 from .loss import Loss
-from .tensor import Tensor, TensorContext
+from .tensor import Tensor, TensorContext, _backward, _save
 
 
 def _give(placeholder: Tensor, new) -> None:
     """Puts new values, from a tensor or an array, into a tensor that a graph is built on."""
-    if new is placeholder:
+    if placeholder._is_now(new):
         return
     if isinstance(new, Tensor):
         placeholder.set(new)
@@ -61,6 +61,8 @@ class Model(ABC):
         self.weights: list[Tensor] = []
         self.targets = Tensor([[0.0]], requires_grad=False, device=self.context.device)
         self.loss: Tensor | None = None
+        # The last loss, if it was not for this model's own output but for something made from it.
+        self._other_loss: Tensor | None = None
 
     @abstractmethod
     def forward(self, model_inputs: Tensor) -> Tensor:
@@ -115,8 +117,20 @@ class Model(ABC):
             weight.requires_grad = True
 
     def backward(self, *, accumulate: bool = False, device_optim=None) -> None:
-        """See `TensorContext.backward`."""
-        self.context.backward(accumulate=accumulate, device_optim=device_optim)
+        """Finds the gradients of the last loss. With an optimiser, also takes one step."""
+        if self._other_loss is not None:
+            if not accumulate:
+                self.zero_grad()
+            _backward([self._other_loss], accumulate)
+            if device_optim is not None:
+                device_optim.step()
+        elif self.loss is not None:
+            self.context.backward(accumulate=accumulate, device_optim=device_optim)
+        else:
+            raise RuntimeError(
+                f"{type(self).__name__}.backward: there is no loss yet; call calculate_loss first, "
+                "or backward() on a loss of your own"
+            )
 
     def zero_grad(self) -> None:
         self.context.zero_grads()
@@ -130,8 +144,7 @@ class Model(ABC):
 
     def save(self, path: str) -> None:
         """Saves the model with its weights, but without gradients."""
-        with open(path, "wb") as f:
-            pickle.dump(self, f)
+        _save(self, path)
 
     @staticmethod
     def load(path: str) -> Any:
@@ -143,8 +156,9 @@ class Model(ABC):
         return len(self.context)
 
     def __call__(self, input_tensor: Tensor, *, execute: bool = False) -> Tensor:
-        """Runs the model. With `execute`, computes the output now and not when it is first read."""
-        out = self.forward(input_tensor)
+        """Runs the model. With `execute`, computes the output now and not when it is first read. Later
+        runs do not change the result."""
+        out = self.forward(input_tensor)._result_now()
         return out.compute() if execute else out
 
     def __repr__(self) -> str:
@@ -210,10 +224,10 @@ class Layer:
 
     def forward(self, forward_inputs: Tensor) -> Tensor:
         """The output for a new input. In a model, the input is already the output of the layer before."""
-        if forward_inputs is not self.layer_input_tensors:
+        if not self.layer_input_tensors._is_now(forward_inputs):
             _give(self.layer_input_tensors, forward_inputs)
             self.context.forward()
-        return self.layer_output
+        return self.layer_output._result_now()
 
     def __repr__(self) -> str:
         function = getattr(self.activation_function, "__name__", self.activation_function)

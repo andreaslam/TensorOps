@@ -14,7 +14,7 @@ import numpy as np
 
 from . import lazy
 from .lazy import Node, ShapeError, apply, const
-from .tensor import Tensor, _broadcast, _scale, _shift
+from .tensor import Tensor, _broadcast, _save, _scale, _shift
 
 
 def _number(value: float) -> Node:
@@ -71,11 +71,16 @@ class Optim:
         return {"lr": self.lr}
 
     def step(self) -> None:
-        """Changes each weight that has a gradient. If any gradient is not finite, raises and changes
-        nothing."""
+        """Changes each weight that has a gradient. If any gradient is not finite, or no weight has one,
+        raises and changes nothing."""
         active = [p for p in self.parameters if p.requires_grad and p.grads is not None]
         if not active:
-            return
+            if any(p.requires_grad for p in self.parameters):
+                raise RuntimeError(
+                    f"{type(self).__name__}.step: no weight has a gradient. Call backward() first. An optimiser "
+                    "loaded from a file has its own weights, unless you give load() the model's"
+                )
+            return  # They are all frozen.
         for p in active:
             if p.grads.shape != p.shape:
                 raise ShapeError(f"a weight of shape {p.shape} has a gradient of shape {p.grads.shape}")
@@ -124,16 +129,32 @@ class Optim:
         return grads
 
     def save(self, path: str) -> None:
-        """Saves the optimiser and its weights. To keep a model and its optimiser sharing weights, pickle
-        them together."""
-        with open(path, "wb") as f:
-            pickle.dump(self, f)
+        """Saves the optimiser and its weights."""
+        _save(self, path)
 
     @staticmethod
-    def load(path: str) -> Any:
-        """Only load files you trust: a pickle can run code."""
+    def load(path: str, parameters: list[Tensor] | None = None) -> Any:
+        """Only load files you trust: a pickle can run code. To go on training a model that was loaded too,
+        give its weights, in the same order as before. Otherwise the optimiser has its own copies."""
         with open(path, "rb") as f:
-            return pickle.load(f)
+            optim = pickle.load(f)
+        if parameters is not None:
+            optim._train_instead(list(parameters))
+        return optim
+
+    def _train_instead(self, parameters: list[Tensor]) -> None:
+        """Moves everything that is remembered for each weight to other weights."""
+        old = self.parameters
+        if [p.shape for p in old] != [p.shape for p in parameters]:
+            raise ValueError(
+                f"load: the optimiser was saved with {len(old)} weights of shapes {[p.shape for p in old]}, "
+                f"but got {len(parameters)} of shapes {[p.shape for p in parameters]}"
+            )
+        self.parameters = parameters
+        for remembered in [self.steps, *self.state()]:
+            values = [remembered[p] for p in old]
+            remembered.clear()
+            remembered.update(zip(parameters, values))
 
 
 def _smaller(x: Node, limit: float) -> Node:

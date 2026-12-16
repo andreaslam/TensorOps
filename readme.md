@@ -138,8 +138,8 @@ python benchmarks/mnist_accuracy.py                # the accuracies; takes a few
   softmax and argmax, with gradients for everything that has one.
 - **Models:** `Model`, `SequentialModel`, `SimpleSequentialModel`, `FullyConnectedNetwork`.
 - **Losses:** L1, MSE, BCE, cross-entropy.
-- **Optimisers:** SGD, Adam and AdamW, with weight decay and gradient clipping. Steps whose gradients are
-  not finite are skipped.
+- **Optimisers:** SGD, Adam and AdamW, with weight decay and gradient clipping. A step
+  whose gradients are not finite raises an error and changes nothing.
 - **ONNX:** `export_onnx` and `import_onnx` in `tensorops/utils/onnx_exporter.py`, for fully connected
   networks and the operators above.
 

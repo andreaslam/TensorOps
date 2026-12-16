@@ -37,16 +37,23 @@ class ShapeError(ValueError, AssertionError):
 class Node:
     """One step. `op` is a primitive of the core, or Data, Const or Grad."""
 
-    __slots__ = ("op", "src", "arg", "shape", "dtype", "array", "depth", "__weakref__")
+    __slots__ = ("op", "src", "arg", "shape", "dtype", "array", "depth", "copies", "__weakref__")
 
     def __init__(self, op, src, arg, shape, dtype, array=None):
         self.op, self.src, self.arg, self.shape, self.dtype = op, src, arg, shape, dtype
         self.array = array
+        self.copies = []  # Weak references to detached nodes, which take this one's value.
         # How many steps must run one after another before this one.
         self.depth = 1 + max((s.depth for s in src), default=0) if src else 0
 
     def store(self, array):
         self.array, self.depth = array, 0
+        if self.op == "Detach":
+            self.src = ()  # No gradient ever needs them, so they need not stay in memory.
+        for copy in [ref() for ref in self.copies]:
+            if copy is not None and copy.array is None:
+                copy.store(array)
+        self.copies = []
 
     def __repr__(self):
         return f"Node({self.op}, shape={self.shape}, {self.dtype}{', stored' if self.array else ''})"
@@ -65,7 +72,7 @@ class Gradients:
         self.through = set()
         useful = set(self.wrt)
         for node in _in_order([loss], lambda n: n.src):
-            if not useful.isdisjoint(node.src):
+            if node.op != "Detach" and not useful.isdisjoint(node.src):
                 useful.add(node)
                 self.through.add(node)
         # Weak, so that a pass and its nodes do not keep each other alive.
@@ -125,6 +132,17 @@ def const(value, shape=(), dtype="f32"):
     """One number, repeated to fill the shape. It becomes part of the program, so a number that changes
     all the time should be `data` instead."""
     return Node("Const", (), value, tuple(shape), dtype)
+
+
+def detached(node):
+    """The same value, which gradients do not pass through. It forgets how it was computed as soon as
+    the value is known, so a running total does not keep every batch in memory."""
+    copy = apply("Detach", node, arg="store")
+    if node.array is not None:
+        copy.store(node.array)
+    else:
+        node.copies.append(weakref.ref(copy))
+    return copy
 
 
 def apply(op, *src, arg=None):
@@ -245,7 +263,8 @@ def build(targets, plan=None):
                     if n.op == "Grad" and n.arg is node.arg:
                         ids[n] = by_input[n.src[1]]
         else:
-            ids[node] = g.op(node.op, [ids[s] for s in node.src], node.arg)
+            arg = None if node.op == "Detach" else node.arg
+            ids[node] = g.op(node.op, [ids[s] for s in node.src], arg)
     return g, [ids[t] for t in targets], arrays
 
 
@@ -264,6 +283,7 @@ def realise(targets):
     plan = _plan(wanted)
     for found in plan[2]:  # The plan already covers these, because the gradients need them.
         wanted += [n for n in (found.loss, *found.keep) if n.array is None]
+    wanted += [n for n in plan[0] if n.op == "Detach" and n.arg == "store" and n.array is None]
     wanted = list(dict.fromkeys(wanted))
     for node, array in zip(wanted, run_graph(*build(wanted, plan))):
         node.store(array)

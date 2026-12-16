@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from tensorops.lazy import ShapeError
 from tensorops.loss import CrossEntropyLoss, MSELoss
 from tensorops.model import Layer
-from tensorops.optim import SGD
+from tensorops.optim import SGD, Adam
 from tensorops.tensor import Tensor, TensorContext, relu
 from tensorops.utils.models import FullyConnectedNetwork, SequentialModel, SimpleSequentialModel
 
@@ -66,7 +66,7 @@ def test_loss_and_gradients_match_pytorch(target):
     out, params = torch_output(model)
     want = F.cross_entropy(out, torch.tensor(target))
     want.backward()
-    assert loss is model.loss and loss.item() == pytest.approx(want.item(), rel=1e-5)
+    assert loss.node is model.loss.node and loss.item() == pytest.approx(want.item(), rel=1e-5)
     for w, p in zip(model.weights, params):
         np.testing.assert_allclose(w.grads.values, p.grad.numpy(), rtol=1e-4, atol=1e-6)
 
@@ -76,7 +76,7 @@ def test_loss_is_wired_once():
     first = model.calculate_loss(model(Tensor(X)), Tensor(Y))
     ops, value = len(model), first.item()
     second = model.calculate_loss(model(Tensor(X * 3)), Tensor(1 - Y))
-    assert second is first and len(model) == ops and second.item() != value
+    assert len(model) == ops and first.item() == value != second.item()
 
 
 def test_loss_of_some_other_output():
@@ -185,3 +185,108 @@ def test_a_layer_on_its_own():
 def test_the_result_of_an_operator_cannot_be_frozen():
     with pytest.raises(TypeError, match="Add"):
         (Tensor([1.0]) + 1).requires_grad = False
+
+
+def test_results_stay_as_they_were_when_the_model_runs_again():
+    model = two_layers()
+    first, second = model(Tensor(X)), model(Tensor(X * 3))
+    assert first.tolist() == two_layers()(Tensor(X)).tolist() != second.tolist()
+    losses = [model.calculate_loss(model(Tensor(X * k)), Tensor(Y)) for k in (1, 2, 3)]
+    alone = [two_layers().calculate_loss(two_layers()(Tensor(X * k)), Tensor(Y)).item() for k in (1, 2, 3)]
+    assert [loss.item() for loss in losses] == pytest.approx(alone, rel=1e-6)
+    assert len(set(alone)) == 3
+
+
+def test_a_layer_keeps_earlier_results_too():
+    layer = Layer(TensorContext(), 2, 1, None, output_weights=Tensor([[1.0], [2.0]]))
+    first, second = layer(Tensor([[3.0, 4.0]])), layer(Tensor([[0.0, 1.0]]))
+    assert (first.item(), second.item()) == (11, 2)
+
+
+def test_one_output_can_have_several_losses():
+    model = two_layers()
+    out = model(Tensor(X))
+    ops = None
+    for target in (Y, 1 - Y):
+        loss = model.calculate_loss(out, Tensor(target))
+        ops = ops or len(model)
+        model.backward()
+        want, params = torch_output(model)
+        want = F.cross_entropy(want, torch.tensor(target))
+        want.backward()
+        assert loss.item() == pytest.approx(want.item(), rel=1e-5) and len(model) == ops
+        np.testing.assert_allclose(model.weights[0].grads.values, params[0].grad.numpy(), rtol=1e-4, atol=1e-6)
+
+
+def test_backward_follows_the_loss_of_a_changed_output():
+    model = two_layers()
+    for _ in range(2):  # The second time, the model also has a loss of its own.
+        loss = model.calculate_loss(model(Tensor(X)) * 0.5, Tensor(Y))
+        model.backward()
+        out, params = torch_output(model)
+        want = F.cross_entropy(out * 0.5, torch.tensor(Y))
+        want.backward()
+        assert loss.item() == pytest.approx(want.item(), rel=1e-5)
+        for w, p in zip(model.weights, params):
+            np.testing.assert_allclose(w.grads.values, p.grad.numpy(), rtol=1e-4, atol=1e-6)
+        model.calculate_loss(model(Tensor(X)), Tensor(Y))
+
+
+def test_backward_without_a_loss():
+    model = two_layers()
+    model(Tensor(X))
+    with pytest.raises(RuntimeError, match="calculate_loss"):
+        model.backward()
+
+
+def test_backward_through_an_earlier_run():
+    model = two_layers()
+    first = model.calculate_loss(model(Tensor(X)) * 0.5, Tensor(Y))
+    model(Tensor(X * 2))
+    with pytest.raises(RuntimeError, match="run again"):
+        first.backward()
+    with pytest.raises(RuntimeError, match="run again"):
+        model.backward()
+
+
+def test_operators_added_to_a_model_follow_it():
+    model = two_layers()
+    with model.context:
+        doubled = model(Tensor(X)) * 2
+    model(Tensor(X * 3))
+    np.testing.assert_allclose(doubled.values, 2 * model(Tensor(X * 3)).values, rtol=1e-6)
+
+
+def test_a_failed_save_leaves_the_old_file(tmp_path):
+    path = tmp_path / "model.pkl"
+    two_layers().save(path)
+    before = path.read_bytes()
+    model = SequentialModel(MSELoss())
+    model.add_layer(3, 2, lambda x: x * 2)
+    for thing in (model, SGD(two_layers().weights)):
+        if isinstance(thing, SGD):
+            thing.cannot_be_saved = lambda: None
+        with pytest.raises(Exception, match="pickle"):
+            thing.save(path)
+        assert path.read_bytes() == before
+
+
+def test_training_goes_on_after_loading_model_and_optimiser(tmp_path):
+    def train(model, optim, steps):
+        for _ in range(steps):
+            loss = model.calculate_loss(model(Tensor(X)), Tensor(Y))
+            model.backward(device_optim=optim)
+        return loss.item()
+
+    model = two_layers()
+    optim = Adam(model.get_weights(), lr=0.1, amsgrads=True)
+    train(model, optim, 3)
+    model.save(tmp_path / "model.pkl")
+    optim.save(tmp_path / "optim.pkl")
+    again = SequentialModel.load(tmp_path / "model.pkl")
+    with pytest.raises(RuntimeError, match="load"):
+        train(again, Adam.load(tmp_path / "optim.pkl"), 1)
+    with pytest.raises(ValueError, match="4 weights"):
+        Adam.load(tmp_path / "optim.pkl", again.get_weights()[:3])
+    optim2 = Adam.load(tmp_path / "optim.pkl", again.get_weights())
+    assert train(again, optim2, 4) == train(model, optim, 4)

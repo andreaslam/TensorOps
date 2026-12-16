@@ -32,8 +32,16 @@ def _as_f32(values) -> np.ndarray:
     return out
 
 
+def _save(thing, path) -> None:
+    """Pickles first and only then opens the file, so a failure does not destroy an older one."""
+    data = pickle.dumps(thing)
+    with open(path, "wb") as f:
+        f.write(data)
+
+
 class Tensor:
     is_op = False
+    live: Tensor | None = None  # See `_result_now`.
 
     def __init__(
         self,
@@ -69,6 +77,20 @@ class Tensor:
         if isinstance(other, (int, float, np.number)):
             return Tensor._of(const(float(other)), self.device)
         return Tensor(other, requires_grad=False, device=self.device)
+
+    def _result_now(self) -> Tensor:
+        """A tensor that stays at this result when a context runs this one again. Its `live` is the one
+        that follows the context."""
+        t = type(self).__new__(type(self))
+        t.node = self.node  # First, because it may still have to be built.
+        t.__dict__.update(self.__dict__)
+        t.live = self.live or self
+        t.grads = None
+        return t
+
+    def _is_now(self, other) -> bool:
+        """Whether the other tensor is this one, or the result that this one has now."""
+        return other is self or getattr(other, "live", None) is self and other.node is self.node
 
     # Values
 
@@ -183,8 +205,7 @@ class Tensor:
 
     def save(self, path) -> None:
         """Saves the tensor and everything it is computed from. Gradients are left out."""
-        with open(path, "wb") as f:
-            pickle.dump(self, f)
+        _save(self, path)
 
     @staticmethod
     def load(path) -> Tensor:
@@ -213,6 +234,10 @@ class Tensor:
         self.grads = Tensor._of(const(float(seed), self.shape), self.device)
 
     def detach(self) -> Tensor:
+        """The same value, which gradients do not pass through."""
+        if self.is_op and TensorContext.current_context is None:
+            # Nothing will run this again, so there is no need to remember the operators behind it.
+            return Tensor._of(lazy.detached(self.node), self.device)
         return StopGrad(self)
 
     def to(self, device) -> Tensor:
@@ -303,7 +328,7 @@ class Tensor:
         axis = _axis("Softmax", axis, self.shape)
         kept = self.shape[:axis] + (1,) + self.shape[axis + 1 :]
         # Taking off the largest value changes nothing, but keeps exp from overflowing.
-        exps = (self - Max(self, axis).detach().reshape(kept)).exp()
+        exps = (self - StopGrad(Max(self, axis)).reshape(kept)).exp()
         return exps / exps.sum(axis).reshape(kept)
 
     # Reductions
@@ -461,6 +486,9 @@ class OP(Tensor):
     passes_gradients = True
 
     def __init__(self, *parents: Tensor) -> None:
+        if TensorContext.current_context is not None:
+            # This can run again, and must then follow what its inputs are by that time.
+            parents = [p.live if p.live is not None and p.live._is_now(p) else p for p in parents]
         self.parents = list(parents)
         devices = {p.device for p in parents}
         if len(devices) > 1:
@@ -835,8 +863,13 @@ def _backward(outputs: list[Tensor], accumulate: bool) -> bool:
     # The node each tensor had when the outputs were computed from it. It may have a newer one by now.
     nodes = {t: t.node for t in outputs}
     for t in reversed(order):
-        if not t.is_op or t not in needs:
+        if not t.is_op or t not in nodes:  # Perhaps only a detached tensor was made from it.
             continue
+        if t.node is not nodes[t]:
+            raise RuntimeError(
+                f"backward: a {type(t).__name__} of shape {t.shape} has run again since this was computed "
+                "from it; call backward() before the next run"
+            )
         for parent, node in zip(t.parents, t.used):
             if parent in needs and nodes.setdefault(parent, node) is not node:
                 raise RuntimeError(

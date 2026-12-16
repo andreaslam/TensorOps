@@ -26,20 +26,27 @@ class SequentialModel(Model):
         return self._output
 
     def calculate_loss(self, output: Tensor, target: Tensor) -> Tensor:
-        """The loss for an output of this model. The first call adds the loss to the model's operators,
-        and later ones only put in the new target."""
-        if output is not self._output:
-            # It belongs to some other graph, so leave this model alone.
+        """The loss for an output of this model, or for something computed from it. The first call for an
+        output adds the loss to the model's operators, and later ones only put in the new target."""
+        if not self._output._is_now(output):
+            # The model cannot replay what was done to its output, so this loss stands on its own.
             with TensorContext(self.context.device):
-                return self.loss_criterion(output, target)
+                self._other_loss = self.loss_criterion(output, target)
+            return self._other_loss
+        self._other_loss = None
         if self.loss is None:
             if target.shape != self.targets.shape:  # Class numbers, for example.
                 self.targets = Tensor(target.values, requires_grad=False, device=target.device)
             with self.context:
-                self.loss = self.loss_criterion(output, self.targets)
+                self.loss = self.loss_criterion(self._output, self.targets)
         _give(self.targets, target)
-        self.context.forward()
-        return self.loss
+        # Only the loss depends on the target. The output must stay as it is.
+        changed = {self.targets}
+        for op in self.context.ops:
+            if not changed.isdisjoint(op.parents):
+                op.rebuild()
+                changed.add(op)
+        return self.loss._result_now()
 
 
 class SimpleSequentialModel(SequentialModel):

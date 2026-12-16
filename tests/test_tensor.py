@@ -9,7 +9,7 @@ import torch
 from tensorops import lazy
 from tensorops.device import TensorOpsDevice
 from tensorops.lazy import ShapeError
-from tensorops.tensor import Max, Min, Tensor, eye, ones, repeat, zeros
+from tensorops.tensor import Max, Min, StopGrad, Tensor, TensorContext, eye, ones, repeat, zeros
 
 
 def check(ours, theirs, *arrays, atol=1e-6, grads=True):
@@ -331,3 +331,54 @@ def test_devices():
     for ask in (lambda: TensorOpsDevice.OPENCL, lambda: TensorOpsDevice("OpenCL")):
         with pytest.raises(ValueError, match="removed"):
             ask()
+
+
+def test_a_detached_total_forgets_the_batches():
+    import gc
+    import weakref
+
+    w = Tensor([2.0])
+    total, batches = Tensor(0.0, requires_grad=False), []
+    for i in range(6):
+        x = Tensor(np.full(1000, float(i)), requires_grad=False)
+        loss = (w * x).sum()
+        if i % 2:
+            loss.item()
+        total = total + loss.detach()
+        batches.append(weakref.ref(x.node))
+    del x, loss
+    assert total.item() == 2000 * 15
+    gc.collect()
+    assert [b() for b in batches] == [None] * 6
+
+
+@pytest.mark.parametrize("detach_first", [True, False])
+def test_a_detached_loss_forgets_its_batch_once_the_loss_is_known(detach_first):
+    import weakref
+
+    x = Tensor(np.ones(1000), requires_grad=False)
+    batch, loss = weakref.ref(x.node), (Tensor([2.0]) * x).sum()
+    if detach_first:
+        total = Tensor(1.0) + loss.detach()
+    assert loss.item() == 2000
+    if not detach_first:
+        total = Tensor(1.0) + loss.detach()
+    del x, loss
+    assert batch() is None and total.item() == 2001
+
+
+def test_a_detached_value_as_a_new_start():
+    x = Tensor([3.0])
+    y = (x * x).detach()
+    y.requires_grad = True
+    loss = (y * y * x).sum()
+    assert loss.item() == 243
+    loss.backward()
+    assert (y.grads.item(), x.grads.item()) == (54, 81)
+
+
+def test_an_input_behind_a_detach_gets_no_gradient():
+    x, y = Tensor([2.0]), Tensor([3.0])
+    with TensorContext():
+        (x * StopGrad(y * y)).backward()
+    assert x.grads.item() == 9 and y.grads is None

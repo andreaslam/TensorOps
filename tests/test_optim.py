@@ -179,8 +179,11 @@ def test_a_weight_that_joins_later_starts_fresh():
 def test_no_gradients_at_all():
     w = Tensor([1.0], weight=True)
     optim = SGD([w])
-    optim.step()
-    assert w.item() == 1
+    with pytest.raises(RuntimeError, match="backward"):
+        optim.step()
+    w.requires_grad = False
+    optim.step()  # A frozen model has nothing to do, which is fine.
+    assert w.item() == 1 and optim.t == 0
 
 
 @pytest.mark.parametrize("bad", [float("inf"), float("nan")])
