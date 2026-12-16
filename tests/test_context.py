@@ -59,6 +59,16 @@ def test_backward_replaces_or_adds_up():
     assert x.grads is None and middle.grads is None
 
 
+def test_backward_clears_what_no_longer_gets_a_gradient():
+    with TensorContext() as context:
+        x, y = Tensor([2.0]), Tensor([3.0])
+        x * y
+    context.backward()
+    y.requires_grad = False
+    context.backward()
+    assert x.grads.tolist() == [3] and y.grads is None
+
+
 def test_several_outputs_are_added_up():
     with TensorContext() as context:
         x, fixed = Tensor([2.0, 3.0]), Tensor([1.0, 5.0], requires_grad=False)
