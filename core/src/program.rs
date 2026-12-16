@@ -16,7 +16,7 @@ use std::time::Instant;
 /// Compiling follows chains of nodes by recursion. Only the part that is used takes up real memory.
 const COMPILE_STACK: usize = 1 << 30;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Options {
     pub fuse: bool,
     /// 1 prints a line per kernel with its time, and 3 also prints the generated source.

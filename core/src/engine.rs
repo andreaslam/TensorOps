@@ -3,13 +3,16 @@
 //! The weights of a model never need to leave the device between training steps. An assign does not
 //! even copy them: the array takes the memory that holds its new value, and its old memory is used
 //! for the next run.
+//!
+//! Programs are kept too. A training loop builds the same graph at every step, so from the second step
+//! on, its program is simply found again.
 
 use crate::device::{BufferId, Device};
 use crate::dtype::DType;
 use crate::error::{Error, Result};
-use crate::graph::{Graph, NodeId};
+use crate::graph::{Graph, Node, NodeId, Op};
 use crate::program::{Options, Program};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// A panic never leaves this module's data half changed, so a poisoned lock is still fine to use.
@@ -104,19 +107,74 @@ impl<D: Device> Array<D> {
 /// Memory for values inside a program, kept for the next run. Grouped by size.
 type Spare<D> = HashMap<usize, Vec<Memory<D>>>;
 
+/// Everything that decides what a program does. Nodes and buffer slots are numbered from 0 in the order
+/// they were made, so that the same calculation in another graph gives the same key.
+///
+/// Keys are compared in full. Two programs with the same hash are still told apart.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProgramKey {
+    nodes: Vec<Node>,
+    targets: Vec<NodeId>,
+    options: Options,
+}
+
+/// Also returns the graph's own slot for each slot in the key.
+pub fn program_key(g: &Graph, targets: &[NodeId], options: &Options) -> (ProgramKey, Vec<u32>) {
+    let mut number = HashMap::new();
+    let (mut nodes, mut slots) = (vec![], vec![]);
+    for id in g.topo(targets) {
+        let mut n = g.node(id).clone();
+        for s in &mut n.src {
+            *s = number[s];
+        }
+        if let Op::Buffer { slot } = &mut n.op {
+            slots.push(*slot);
+            *slot = slots.len() as u32 - 1;
+        }
+        number.insert(id, NodeId(nodes.len() as u32));
+        nodes.push(n);
+    }
+    let targets = targets.iter().map(|id| number[id]).collect();
+    (ProgramKey { nodes, targets, options: *options }, slots)
+}
+
+/// How many programs to keep.
+const CACHED_PROGRAMS: usize = 64;
+
+struct Cached<D: Device> {
+    program: Program<D>,
+    /// The slots of the graph it was compiled from, in the order of the key.
+    slots: Vec<u32>,
+    last_used: u64,
+}
+
+struct State<D: Device> {
+    spare: Spare<D>,
+    programs: HashMap<ProgramKey, Cached<D>>,
+    /// Counts runs, to know which program was used longest ago.
+    runs: u64,
+    compiled: usize,
+}
+
 pub struct Engine<D: Device> {
     device: Arc<D>,
     /// Locked during a run, so programs run one at a time and can all use the same memory.
-    spare: Mutex<Spare<D>>,
+    state: Mutex<State<D>>,
 }
 
 impl<D: Device> Engine<D> {
     pub fn new(device: D) -> Engine<D> {
-        Engine { device: Arc::new(device), spare: Mutex::default() }
+        let state = State { spare: HashMap::new(), programs: HashMap::new(), runs: 0, compiled: 0 };
+        Engine { device: Arc::new(device), state: Mutex::new(state) }
     }
 
     pub fn device(&self) -> &Arc<D> {
         &self.device
+    }
+
+    /// How many programs were compiled so far, rather than found again.
+    pub fn compiled(&self) -> usize {
+        lock(&self.state).compiled
     }
 
     /// Computes the targets. `inputs` holds an array for each buffer slot.
@@ -134,9 +192,25 @@ impl<D: Device> Engine<D> {
         D: Sync,
         D::Executable: Send,
     {
-        let program = Program::compile(&*self.device, g, targets, options)?;
-        let mut spare = lock(&self.spare);
-        self.run_program(&program, inputs, &mut spare)
+        check_inputs(g, targets, inputs)?;
+        let (key, slots) = program_key(g, targets, options);
+        let mut state = lock(&self.state);
+        let State { spare, programs, runs, compiled } = &mut *state;
+        *runs += 1;
+        if !programs.contains_key(&key) {
+            let program = Program::compile(&*self.device, g, targets, options)?;
+            *compiled += 1;
+            if programs.len() >= CACHED_PROGRAMS {
+                let oldest = programs.iter().min_by_key(|(_, p)| p.last_used).map(|(key, _)| key.clone());
+                programs.remove(&oldest.expect("the cache is full"));
+            }
+            programs.insert(key.clone(), Cached { program, slots: slots.clone(), last_used: 0 });
+        }
+        let cached = programs.get_mut(&key).expect("just inserted");
+        cached.last_used = *runs;
+        // The program knows each buffer by its slot in the graph that was compiled.
+        let arrays = cached.slots.iter().zip(&slots).map(|(&old, new)| (old, inputs[new].clone())).collect();
+        self.run_program(&cached.program, &arrays, spare)
     }
 
     fn run_program(
@@ -145,7 +219,6 @@ impl<D: Device> Engine<D> {
         inputs: &HashMap<u32, Array<D>>,
         spare: &mut Spare<D>,
     ) -> Result<Vec<Array<D>>> {
-        check_inputs(program, inputs)?;
         // Whatever this run does not need again is freed at the end, so that memory from a program that
         // never comes back is not kept forever.
         let mut old = std::mem::take(spare);
@@ -205,9 +278,21 @@ impl<D: Device> Engine<D> {
     }
 }
 
-fn check_inputs<D: Device>(program: &Program<D>, inputs: &HashMap<u32, Array<D>>) -> Result<()> {
-    let mut seen = HashMap::new();
-    for (slot, dtype, shape) in &program.expected {
+/// Every buffer the targets depend on needs an array that fits.
+fn check_inputs<D: Device>(g: &Graph, targets: &[NodeId], inputs: &HashMap<u32, Array<D>>) -> Result<()> {
+    let mut bound = HashMap::new();
+    let mut assigned = HashSet::new();
+    let mut twice = vec![];
+    for id in g.topo(targets) {
+        let Node { op, src, dtype, shape } = g.node(id);
+        let slot = match op {
+            Op::Buffer { slot } => slot,
+            Op::Assign => {
+                assigned.insert(src[0]);
+                continue;
+            }
+            _ => continue,
+        };
         let Some(array) = inputs.get(slot) else {
             return Err(Error::Invalid(format!("buffer {slot} with shape {shape:?} was given no data")));
         };
@@ -219,13 +304,15 @@ fn check_inputs<D: Device>(program: &Program<D>, inputs: &HashMap<u32, Array<D>>
                 array.shape
             )));
         }
-        if let Some(other) = seen.insert(Arc::as_ptr(&array.memory), *slot) {
-            if program.assigns.iter().any(|(assigned, _)| assigned == slot || *assigned == other) {
-                return Err(Error::Invalid(format!(
-                    "buffers {other} and {slot} are the same array, and one of them is assigned"
-                )));
-            }
+        if let Some(other) = bound.insert(Arc::as_ptr(&array.memory), id) {
+            twice.push([other, id]);
         }
     }
-    Ok(())
+    match twice.iter().find(|pair| pair.iter().any(|id| assigned.contains(id))) {
+        Some([a, b]) => Err(Error::Invalid(format!(
+            "nodes {} and {} are given the same array, and one of them is assigned",
+            a.0, b.0
+        ))),
+        None => Ok(()),
+    }
 }

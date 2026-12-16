@@ -381,8 +381,15 @@ impl PyGraph {
     }
 }
 
+/// How many programs `run_arrays` has compiled, rather than found again. For tests.
+#[pyfunction]
+fn compile_count() -> usize {
+    engine().compiled()
+}
+
 #[pymodule]
 fn tensorops_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(compile_count, m)?)?;
     m.add_class::<PyArray>()?;
     m.add_class::<PyGraph>()
 }
