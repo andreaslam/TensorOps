@@ -458,6 +458,7 @@ class OP(Tensor):
     """A calculation on other tensors. Subclasses say how in `build`."""
 
     is_op = True
+    passes_gradients = True
 
     def __init__(self, *parents: Tensor) -> None:
         self.parents = list(parents)
@@ -479,7 +480,6 @@ class OP(Tensor):
         """Computes this from what its inputs are now."""
         self.used = tuple(p.node for p in self.parents)
         self.node = self.build(*self.used)
-        self.requires_grad = any(p.requires_grad for p in self.parents)
 
     @property
     def node(self) -> Node:
@@ -490,6 +490,15 @@ class OP(Tensor):
     @node.setter
     def node(self, node: Node) -> None:
         self._node = node
+
+    @property
+    def requires_grad(self) -> bool:
+        """Whether any input that gradients can reach wants one. Not stored, because that can change."""
+        return self in _with_gradients([self])[1]
+
+    @requires_grad.setter
+    def requires_grad(self, _) -> None:
+        self._must_be_input("given requires_grad")
 
     @property
     def tensor1(self) -> Tensor:
@@ -789,12 +798,10 @@ class PermuteOP(OP):
 class StopGrad(OP):
     """The same value, which gradients do not pass through."""
 
+    passes_gradients = False
+
     def build(self, x):
         return apply("Detach", x)
-
-    def rebuild(self) -> None:
-        super().rebuild()
-        self.requires_grad = False
 
 
 def relu(x) -> LeakyReLU:
@@ -808,13 +815,19 @@ def leaky_relu(x, leaky_grad=0.01) -> LeakyReLU:
 # Gradients
 
 
-def _backward(outputs: list[Tensor], accumulate: bool) -> bool:
-    """Gives every tensor behind the outputs the gradient of their sum. Says whether there was any."""
+def _with_gradients(outputs: list[Tensor]) -> tuple[list[Tensor], set[Tensor]]:
+    """Everything behind the outputs, inputs first, and which of it gets a gradient."""
     order = lazy._in_order(outputs, lambda t: t.parents if t.is_op else ())
     needs = set()
     for t in order:
-        if t.requires_grad and (not t.is_op or any(p in needs for p in t.parents)):
+        if t.passes_gradients and any(p in needs for p in t.parents) if t.is_op else t.requires_grad:
             needs.add(t)
+    return order, needs
+
+
+def _backward(outputs: list[Tensor], accumulate: bool) -> bool:
+    """Gives every tensor behind the outputs the gradient of their sum. Says whether there was any."""
+    order, needs = _with_gradients(outputs)
     outputs = [t for t in outputs if t in needs]
     if not outputs:
         return False
