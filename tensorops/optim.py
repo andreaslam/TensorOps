@@ -1,109 +1,179 @@
+"""Optimisers: how gradients change the weights.
+
+A step is a calculation like any other, so it runs in the same program as the model and its gradients.
+It makes new arrays for the weights and takes them only if every gradient was finite. So a step happens
+completely or not at all, and anything computed from the old weights stays right.
+"""
+
 from __future__ import annotations
 
-import math
-import os
 import pickle
 from typing import Any
 
-from tensorops.tensor import Tensor
+import numpy as np
+
+from . import lazy
+from .lazy import Node, ShapeError, apply, const
+from .tensor import Tensor, _broadcast, _scale, _shift
 
 
-def _numeric_grad_for_param(param: Tensor) -> list[float] | None:
-    if param.grads is None:
-        return None
-    # Prefer flat memory view for correct element count; fallback to values.
-    if getattr(param.grads, "flat", None) is not None:
-        g_src = param.grads.flat
-        g_list = list(g_src)
-    else:
-        g_src = param.grads.values
-        if g_src is None:
-            return None
-        # If bytes-like, cast to float view
-        if isinstance(g_src, (bytearray, memoryview, bytes)):
-            g_list = list(memoryview(g_src).cast("f"))
-        else:
-            g_list = list(g_src)
+def _number(value: float) -> Node:
+    """A number that can change between steps. As a constant, each new value would be a new program."""
+    return lazy.data(np.float32(value))
 
-    p_vals = (
-        list(param.flat)
-        if getattr(param, "flat", None) is not None
-        else list(param.values)
-    )
-    if len(g_list) != len(p_vals):
-        if len(g_list) == 1:
-            return [g_list[0]] * len(p_vals)
-        raise ValueError(
-            f"Gradient length {len(g_list)} does not match param length {len(p_vals)}"
-        )
 
-    # Defensive: stop immediately on NaN/Inf grads to avoid corrupting weights.
-    # (If a single param update becomes NaN, the whole model will quickly follow.)
-    for gi in g_list:
-        if math.isnan(gi) or math.isinf(gi):
-            raise ValueError(
-                f"Non-finite gradient detected for param (shape={getattr(param, 'shape', None)})."
-            )
+def _add(a: Node, b: Node) -> Node:
+    return apply("Add", a, b)
 
-    return g_list
+
+def _times(x: Node, number: Node) -> Node:
+    return apply("Mul", x, _broadcast(number, x.shape))
+
+
+def _sum(x: Node) -> Node:
+    return apply("Reshape", apply("ReduceSum", x, arg=tuple(range(len(x.shape)))), arg=())
 
 
 class Optim:
     def __init__(
         self,
-        lr=1e-3,
+        parameters: list[Tensor],
+        lr: float = 1e-3,
         maximise: bool = False,
         weight_decay: float = 0.0,
         grad_clip_norm: float | None = None,
         grad_clip_value: float | None = None,
     ) -> None:
+        self.parameters = list(parameters)
+        for p in self.parameters:
+            p._must_be_input("trained")
+        if len({id(p) for p in self.parameters}) != len(self.parameters):
+            raise ValueError(f"{type(self).__name__}: a weight is listed twice")
         self.lr = lr
         self.maximise = maximise
         self.weight_decay = weight_decay
         self.grad_clip_norm = grad_clip_norm
         self.grad_clip_value = grad_clip_value
+        self.t = 0
+        # How many steps each weight has taken. A weight without a gradient sits a step out.
+        self.steps = {p: 0 for p in self.parameters}
 
-    def _apply_clipping(self, g: list[float]) -> list[float]:
-        # Clip by global L2 norm if configured
-        if self.grad_clip_norm is not None:
-            norm2 = sum(gi * gi for gi in g)
-            if norm2 > 0:
-                norm = math.sqrt(norm2)
-                if norm > self.grad_clip_norm:
-                    scale = self.grad_clip_norm / norm
-                    g = [gi * scale for gi in g]
-        # Elementwise clamp if configured
-        if self.grad_clip_value is not None:
-            c = self.grad_clip_value
-            g = [max(-c, min(c, gi)) for gi in g]
-        return g
+    def state(self) -> list[dict[Tensor, Tensor | None]]:
+        """What is remembered for each weight between steps."""
+        return []
+
+    def update(self, p: Node, g: Node, state: list[Node], numbers: dict[str, Node]) -> tuple[Node, list]:
+        """The new weight and the new state."""
+        raise NotImplementedError
+
+    def numbers(self, step: int) -> dict[str, float]:
+        """Numbers for a weight's step, counted from 1, that are not the same each time."""
+        return {"lr": self.lr}
 
     def step(self) -> None:
-        pass
+        """Changes each weight that has a gradient. If any gradient is not finite, raises and changes
+        nothing."""
+        active = [p for p in self.parameters if p.requires_grad and p.grads is not None]
+        if not active:
+            return
+        for p in active:
+            if p.grads.shape != p.shape:
+                raise ShapeError(f"a weight of shape {p.shape} has a gradient of shape {p.grads.shape}")
+        grads = [p.grads.node for p in active]
+        # Times 0, everything finite is 0, and nan and inf are nan. So one number speaks for them all.
+        checks = [_sum(_scale(g, 0.0)) for g in grads]
+
+        numbers, new = {}, []
+        for p, g in zip(active, self._clipped(grads)):
+            count = self.steps[p] + 1
+            if count not in numbers:
+                numbers[count] = {k: _number(v) for k, v in self.numbers(count).items()}
+            # Zeros as data, not constants: that way, the first step is the same program as the rest.
+            old = [(Tensor(np.zeros(p.shape)) if s[p] is None else s[p]).node for s in self.state()]
+            g = _scale(g, -1.0) if self.maximise else g
+            weight, state = self.update(p.node, g, old, numbers[count])
+            new.append([weight, *state])
+        lazy.realise(checks + [node for nodes in new for node in nodes])
+
+        for p, check in zip(active, checks):
+            if np.isnan(lazy.read(check)):
+                raise ValueError(
+                    f"the gradient of weight {self.parameters.index(p)} of shape {p.shape} "
+                    "is not finite, so no weight was changed"
+                )
+        self.t += 1
+        for p, (weight, *state) in zip(active, new):
+            p.node = lazy.stored(weight)
+            self.steps[p] += 1
+            for remembered, node in zip(self.state(), state):
+                remembered[p] = Tensor._of(lazy.stored(node), p.device)
+
+    def _clipped(self, grads: list[Node]) -> list[Node]:
+        if self.grad_clip_norm is not None:
+            squares = [_sum(apply("Mul", g, g)) for g in grads]
+            total = squares[0]
+            for s in squares[1:]:
+                total = _add(total, s)
+            norm = _shift(apply("Sqrt", total), 1e-6)
+            share = _scale(apply("Recip", norm), float(self.grad_clip_norm))
+            share = _smaller(share, 1.0)
+            grads = [_times(g, share) for g in grads]
+        if self.grad_clip_value is not None:
+            limit = float(self.grad_clip_value)
+            grads = [apply("Max", _smaller(g, limit), const(-limit, g.shape)) for g in grads]
+        return grads
 
     def save(self, path: str) -> None:
-        """
-        Saves the optimiser to a `.pkl` file.
-
-        Args:
-            path (str): The file path where the optimiser should be saved.
-        """
+        """Saves the optimiser and its weights. To keep a model and its optimiser sharing weights, pickle
+        them together."""
         with open(path, "wb") as f:
             pickle.dump(self, f)
 
     @staticmethod
     def load(path: str) -> Any:
-        """
-        Loads an optimiser from a `.pkl` file.
-
-        Args:
-            path (str): The file path from which to load the optimiser.
-
-        Returns:
-            Optim: The loaded optimiser.
-        """
+        """Only load files you trust: a pickle can run code."""
         with open(path, "rb") as f:
             return pickle.load(f)
+
+
+def _smaller(x: Node, limit: float) -> Node:
+    return _scale(apply("Max", _scale(x, -1.0), const(-limit, x.shape)), -1.0)
+
+
+class SGD(Optim):
+    def __init__(
+        self,
+        parameters: list[Tensor],
+        lr: float = 1e-3,
+        maximise: bool = False,
+        weight_decay: float = 0.0,
+        nesterov: bool = False,
+        dampening: float = 0,
+        momentum: float = 0,
+        *,
+        grad_clip_norm: float | None = None,
+        grad_clip_value: float | None = None,
+    ) -> None:
+        super().__init__(parameters, lr, maximise, weight_decay, grad_clip_norm, grad_clip_value)
+        self.dampening = dampening
+        self.nesterov = nesterov
+        self.momentum = momentum
+        self.b_t: dict[Tensor, Tensor | None] = {p: None for p in self.parameters}
+
+    def state(self):
+        return [self.b_t] if self.momentum else []
+
+    def numbers(self, step):
+        # The first gradient counts in full, as in PyTorch.
+        return {"lr": self.lr, "share": 1.0 if step == 1 else 1.0 - self.dampening}
+
+    def update(self, p, g, state, numbers):
+        if self.weight_decay:
+            g = _add(g, _scale(p, self.weight_decay))
+        if state:
+            state = [_add(_scale(state[0], self.momentum), _times(g, numbers["share"]))]
+            g = _add(g, _scale(state[0], self.momentum)) if self.nesterov else state[0]
+        return _add(p, _scale(_times(g, numbers["lr"]), -1.0)), state
 
 
 class Adam(Optim):
@@ -116,307 +186,50 @@ class Adam(Optim):
         eps: float = 1e-8,
         weight_decay: float = 0.0,
         amsgrads: bool = False,
+        *,
+        grad_clip_norm: float | None = None,
+        grad_clip_value: float | None = None,
     ) -> None:
-        super().__init__(lr, maximise, weight_decay)
-        self.parameters = parameters
-        self.t = 0
+        super().__init__(parameters, lr, maximise, weight_decay, grad_clip_norm, grad_clip_value)
         self.betas = betas
-        self.m: dict[Tensor, list[float] | None] = {param: None for param in parameters}
-        self.v: dict[Tensor, list[float] | None] = {param: None for param in parameters}
         self.eps = eps
         self.amsgrads = amsgrads
-        self.v_hat_max: dict[Tensor, list[float] | None] = {
-            param: None for param in parameters
-        }
+        self.m: dict[Tensor, Tensor | None] = {p: None for p in self.parameters}
+        self.v: dict[Tensor, Tensor | None] = {p: None for p in self.parameters}
+        self.v_max: dict[Tensor, Tensor | None] = {p: None for p in self.parameters}
 
-    def step(self) -> None:
-        self.t += 1
-        for param in filter(lambda p: p.requires_grad, self.parameters):
-            g_t = _numeric_grad_for_param(param)
-            if g_t is None:
-                continue
+    def state(self):
+        return [self.m, self.v, self.v_max] if self.amsgrads else [self.m, self.v]
 
-            p_vals = param.values
+    def numbers(self, step):
+        # m and v start at 0, so early on they are too small by these factors.
+        first, second = (1 / (1 - beta**step) for beta in self.betas)
+        return {"lr": self.lr, "lr_m": self.lr * first, "fix_v": second}
 
-            if self.maximise:
-                g_t = [-g for g in g_t]
+    def decay(self, p, g, numbers):
+        """Adds weight decay to the gradient, so that it goes through the averages too."""
+        return p, _add(g, _scale(p, self.weight_decay))
 
-            if self.weight_decay != 0.0:
-                g_t = [g + self.weight_decay * v for g, v in zip(g_t, p_vals)]
-
-            g_t = self._apply_clipping(g_t)
-
-            # Update biased first moment estimate
-            if self.m[param] is None:
-                self.m[param] = [(1 - self.betas[0]) * g for g in g_t]
-            else:
-                self.m[param] = [
-                    self.betas[0] * m + (1 - self.betas[0]) * g
-                    for m, g in zip(self.m[param], g_t)  # pyright: ignore[reportArgumentType]
-                ]
-
-            # Update biased second raw moment estimate
-            if self.v[param] is None:
-                self.v[param] = [(1 - self.betas[1]) * (g**2) for g in g_t]
-            else:
-                self.v[param] = [
-                    self.betas[1] * v + (1 - self.betas[1]) * (g**2)
-                    for v, g in zip(self.v[param], g_t)  # pyright: ignore[reportArgumentType]
-                ]
-
-            # Bias-corrected estimates
-            m_list = self.m[param] or []
-            v_list = self.v[param] or []
-            m_hat_t = [m / (1 - self.betas[0] ** self.t) for m in m_list]
-            v_hat_t = [v / (1 - self.betas[1] ** self.t) for v in v_list]
-
-            if self.amsgrads:
-                if self.v_hat_max[param] is None:
-                    self.v_hat_max[param] = list(v_hat_t)
-                else:
-                    self.v_hat_max[param] = [
-                        max(v_max, v)
-                        for v_max, v in zip(self.v_hat_max[param], v_hat_t)  # pyright: ignore[reportArgumentType]
-                    ]
-                denom = [
-                    math.sqrt(v_max) + self.eps
-                    for v_max in (self.v_hat_max[param] or [])
-                ]
-            else:
-                denom = [math.sqrt(v) + self.eps for v in v_hat_t]
-
-            # Use flat view to fetch and update parameters
-            p_vals_floats = (
-                list(param.flat)
-                if getattr(param, "flat", None) is not None
-                else list(p_vals)
-            )
-            updated = [
-                p - self.lr * m / d for p, m, d in zip(p_vals_floats, m_hat_t, denom)
-            ]
-            param.values = updated
+    def update(self, p, g, state, numbers):
+        if self.weight_decay:
+            p, g = self.decay(p, g, numbers)
+        b1, b2 = self.betas
+        m = _add(_scale(state[0], b1), _scale(g, 1 - b1))
+        v = _add(_scale(state[1], b2), _scale(apply("Mul", g, g), 1 - b2))
+        new = [m, v]
+        if self.amsgrads:
+            v = apply("Max", state[2], v)
+            new.append(v)
+        size = _shift(apply("Sqrt", _times(v, numbers["fix_v"])), self.eps)
+        change = apply("Mul", _times(m, numbers["lr_m"]), apply("Recip", size))
+        return _add(p, _scale(change, -1.0)), new
 
 
-class AdamW(Optim):
-    def __init__(
-        self,
-        parameters: list[Tensor],
-        lr: float = 1e-3,
-        maximise: bool = False,
-        betas: tuple[float, float] = (0.9, 0.999),
-        eps: float = 1e-8,
-        weight_decay: float = 0.0,
-        amsgrads: bool = False,
-    ) -> None:
-        super().__init__(lr, maximise, weight_decay)
-        self.parameters = parameters
-        self.t = 0
-        self.betas = betas
-        self.m: dict[Tensor, list[float] | None] = {param: None for param in parameters}
-        self.v: dict[Tensor, list[float] | None] = {param: None for param in parameters}
-        self.eps = eps
-        self.amsgrads = amsgrads
-        self.v_hat_max: dict[Tensor, list[float] | None] = {
-            param: None for param in parameters
-        }
-
-    def step(self) -> None:
-        self.t += 1
-        filtered = list(filter(lambda p: p.requires_grad, self.parameters))
-        for param in filtered:
-            g_t = _numeric_grad_for_param(param)
-            if g_t is None:
-                continue
-
-            # Use flat view for reliable float values
-            p_vals = (
-                list(param.flat)
-                if getattr(param, "flat", None) is not None
-                else list(param.values)
-            )
-
-            if self.maximise:
-                g_t = [-g for g in g_t]
-
-            # Apply gradient clipping
-            g_t = self._apply_clipping(g_t)
-
-            # Update biased first moment estimate
-            if self.m[param] is None:
-                self.m[param] = [(1 - self.betas[0]) * g for g in g_t]
-            else:
-                self.m[param] = [
-                    self.betas[0] * m + (1 - self.betas[0]) * g
-                    for m, g in zip(self.m[param], g_t)
-                ]
-
-            # Update biased second raw moment estimate
-            if self.v[param] is None:
-                self.v[param] = [(1 - self.betas[1]) * (g**2) for g in g_t]
-            else:
-                self.v[param] = [
-                    self.betas[1] * v + (1 - self.betas[1]) * (g**2)
-                    for v, g in zip(self.v[param], g_t)
-                ]
-
-            # Compute bias-corrected moment estimates
-            m_hat_t = [m / (1 - self.betas[0] ** self.t) for m in self.m[param]]
-            v_hat_t = [v / (1 - self.betas[1] ** self.t) for v in self.v[param]]
-
-            if self.amsgrads:
-                if self.v_hat_max[param] is None:
-                    self.v_hat_max[param] = list(v_hat_t)
-                else:
-                    self.v_hat_max[param] = [
-                        max(v_max, v)
-                        for v_max, v in zip(self.v_hat_max[param], v_hat_t)
-                    ]
-                denom = [
-                    math.sqrt(v_max) + self.eps
-                    for v_max in (self.v_hat_max[param] or [])
-                ]
-            else:
-                denom = [math.sqrt(vt) + self.eps for vt in v_hat_t]
-
-            # Decoupled weight decay
-            updated = [
-                v - self.lr * m / d - (self.lr * self.weight_decay * v)
-                for v, m, d in zip(p_vals, m_hat_t, denom)
-            ]
-            param.values = updated
+class AdamW(Adam):
+    def decay(self, p, g, numbers):
+        """Shrinks the weight directly and leaves the gradient alone."""
+        return _add(p, _scale(_times(p, numbers["lr"]), -self.weight_decay)), g
 
 
-class AdamWDevice(Optim):
-    def __init__(
-        self,
-        parameters: list[Tensor],
-        lr: float = 1e-3,
-        betas: tuple[float, float] = (0.9, 0.999),
-        eps: float = 1e-8,
-        weight_decay: float = 0.0,
-    ) -> None:
-        super().__init__(lr, maximise=False, weight_decay=weight_decay)
-        self.parameters = parameters
-        self.t = 0
-        self.betas = betas
-        self.eps = eps
-
-    def build_device_updates(self, ctx) -> tuple[list[tuple], bool]:
-        if self.grad_clip_norm is not None or self.grad_clip_value is not None:
-            raise ValueError("Device AdamW does not support grad clipping")
-
-        cache_enabled = os.getenv("TENSOROPS_DIRECT_INPUT_CACHE", "1").lower()
-        if cache_enabled in ("0", "false", "no", "off"):
-            raise RuntimeError(
-                "Device AdamW requires DirectInput cache. Set TENSOROPS_DIRECT_INPUT_CACHE=1"
-            )
-
-        min_len_env = os.getenv("TENSOROPS_DIRECT_INPUT_CACHE_MIN_LEN", "128")
-        try:
-            min_len = int(min_len_env)
-        except ValueError:
-            min_len = 128
-
-        self.t += 1
-        bias_c1 = 1.0 - (self.betas[0] ** self.t)
-        bias_c2 = 1.0 - (self.betas[1] ** self.t)
-
-        updates: list[tuple] = []
-        for param in filter(lambda p: p.requires_grad, self.parameters):
-            actual_param = param
-            while type(actual_param).__name__ in ("ShapeOP", "StopGrad"):
-                actual_param = getattr(actual_param, "tensor1", actual_param)
-
-            grad = getattr(param, "grads", None)
-            if grad is None or not getattr(grad, "is_op", False):
-                continue
-
-            kernel_id = ctx.kernel_lookup.get(grad)
-            if kernel_id is None:
-                continue
-            if kernel_id < getattr(ctx, "_exec_lim_kernels", 0):
-                continue
-            output_idx = None
-            if kernel_id < len(ctx._kernel_output_index):
-                output_idx = ctx._kernel_output_index[kernel_id].get(grad)
-            if output_idx is None:
-                continue
-
-            param_len = len(actual_param)
-            if param_len < min_len:
-                raise RuntimeError(
-                    "Device AdamW requires DirectInput caching for all params. "
-                    "Set TENSOROPS_DIRECT_INPUT_CACHE_MIN_LEN=1"
-                )
-
-            weight_input = actual_param._get_direct_input()
-            updates.append(
-                (
-                    weight_input,
-                    kernel_id,
-                    output_idx,
-                    float(self.lr),
-                    float(self.betas[0]),
-                    float(self.betas[1]),
-                    float(self.eps),
-                    float(self.weight_decay),
-                    float(bias_c1),
-                    float(bias_c2),
-                )
-            )
-
-        return updates, True
-
-
-class SGD(Optim):
-    def __init__(
-        self,
-        parameters,
-        lr: float = 1e-3,
-        maximise: bool = False,
-        weight_decay: float = 0.0,
-        nesterov: bool = False,
-        dampening: int = 0,
-        momentum: int = 0,
-    ) -> None:
-        super().__init__(lr, maximise, weight_decay)
-        self.parameters = parameters
-        self.t = 0
-        self.dampening = dampening
-        self.nesterov = nesterov
-        self.momentum = momentum
-        self.b_t = {param: 0 for param in parameters}
-
-    def step(self) -> None:
-        self.t += 1
-        for param in filter(lambda p: p.requires_grad, self.parameters):
-            g_t = _numeric_grad_for_param(param)
-            if g_t is None:
-                continue
-
-            p_vals = param.values
-
-            if self.weight_decay != 0.0:
-                g_t = [g + self.weight_decay * v for g, v in zip(g_t, p_vals)]
-
-            if self.momentum != 0:
-                if self.t > 1 and not isinstance(self.b_t[param], int):
-                    self.b_t[param] = [
-                        self.momentum * b + (1 - self.dampening) * g
-                        for b, g in zip(self.b_t[param], g_t)
-                    ]
-                else:
-                    self.b_t[param] = list(g_t)
-
-                if self.nesterov:
-                    g_t = [g + self.momentum * b for g, b in zip(g_t, self.b_t[param])]
-                else:
-                    g_t = self.b_t[param]
-
-            # Apply gradient clipping
-            g_t = self._apply_clipping(g_t)
-
-            if self.maximise:
-                param.values = [v + self.lr * g for v, g in zip(p_vals, g_t)]
-            else:
-                param.values = [v - self.lr * g for v, g in zip(p_vals, g_t)]
+# The old backend had a second AdamW that ran on the GPU. Now every optimiser runs on the device.
+AdamWDevice = AdamW
