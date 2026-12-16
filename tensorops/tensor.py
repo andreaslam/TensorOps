@@ -1,27 +1,40 @@
+"""Tensors, the operators on them, and the context that replays them with new inputs.
+
+A `Tensor` is a handle: it points to a node (see `lazy.py`), which is either data or a calculation that has
+not run yet. Each operator is a small class that says which nodes compute it. Gradients need no code here,
+because the compiler core works them out from those nodes.
+"""
+
 from __future__ import annotations
 
 import math
-import os
 import pickle
-from abc import ABC, abstractmethod
-from functools import reduce
-from operator import mul, xor
-from typing import Optional, cast
 
-import tensorops
+import numpy as np
 
-if tensorops.TENSOROPS_BACKEND_AVAILABLE:
-    try:
-        from . import tensorops_backend
-    except ImportError:
-        tensorops_backend = tensorops.tensorops_backend
-
-from tensorops import rt
-
-# TODO docstrings
+from . import lazy
+from .device import usable
+from .lazy import Gradients, Node, ShapeError, apply, const, size
 
 
-class Tensor(ABC):
+def _as_f32(values) -> np.ndarray:
+    """Whatever the user gave, as an f32 array of the same shape."""
+    if isinstance(values, (bytes, bytearray, memoryview)):
+        return np.frombuffer(values, np.float32)
+    if not isinstance(values, (np.ndarray, np.generic, list, tuple, int, float)):
+        raise TypeError(f"Tensor: cannot hold {type(values).__name__}")
+    given = np.asarray(values)  # Raises ValueError if the rows of a list have different lengths.
+    if given.dtype.kind not in "fiub":
+        raise TypeError(f"Tensor: cannot hold values of type {given.dtype}")
+    out = given.astype(np.float32)
+    if given.dtype.kind in "iu" and given.dtype.itemsize > 2 and not np.array_equal(out, given):
+        raise ValueError("Tensor: f32 cannot hold these whole numbers exactly; keep them below 2**24")
+    return out
+
+
+class Tensor:
+    is_op = False
+
     def __init__(
         self,
         values,
@@ -32,1736 +45,756 @@ class Tensor(ABC):
         grad_tensor: bool = False,
         device=None,
     ) -> None:
-        from .device import TensorOpsDevice
-
+        # enable_fusion, is_op and grad_tensor meant something to the old backends. They change nothing.
+        self.device = usable(device)
+        values = _as_f32(values)
+        self.node: Node = lazy.data(values if values.ndim else values.reshape(1))
         self.weight = weight
-        self.grad_tensor = grad_tensor
-        import platform
+        self.requires_grad = requires_grad or weight
+        self.grads: Tensor | None = None
 
-        self.device = device or (
-            TensorOpsDevice.APPLE
-            if platform.system() == "Darwin"
-            else TensorOpsDevice.OPENCL
-        )  # Default to OpenCL
-        has_value = values is not None
-        assert xor(has_value, is_op), (
-            f"Must be either a valued Tensor or an OP, got {values}"
-        )
-        self.is_op = is_op
-        self.enable_fusion = enable_fusion
-        # user decides whether the tensor can be fused or not, for example, if the user wants to see the value of a tensor, since the value of the tensor might not be guaranteed to be present due to kernel fusion not returning intermediate results. this guarantees that the tensor value is returned
-        self.available_during_exec = False
-        self.memview = None
-        self._direct_input = None
-        self._shape = None  # Initialise _shape early to avoid AttributeError
-        if values is not None:
-            if isinstance(values, (float, int)):
-                self._values = [values]
-            elif isinstance(values, list):
-                self._values = values
-            elif isinstance(values, (bytearray, memoryview, bytes)):
-                self._values = values
-            else:
-                raise ValueError("Invalid subtype inside list!")
-        else:
-            assert isinstance(self, OP), (
-                "Tensor must either have value or is an instance of an OP class!"
-            )
-            # OP can init with no values or grad but needs shape
-            self._values = None
-            self._shape = None
+    @classmethod
+    def _of(cls, node: Node, device=None) -> Tensor:
+        """A tensor for a node that already exists. It gets no gradient."""
+        t = Tensor.__new__(Tensor)
+        t.node, t.device = node, usable(device)
+        t.weight = t.requires_grad = False
+        t.grads = None
+        return t
 
-        self.requires_grad = requires_grad
+    def _operand(self, other) -> Tensor:
+        """The other side of an operator. A plain number becomes part of the program."""
+        if isinstance(other, Tensor):
+            return other
+        if isinstance(other, (int, float, np.number)):
+            return Tensor._of(const(float(other)), self.device)
+        return Tensor(other, requires_grad=False, device=self.device)
 
-        if self._values is not None:
-            if isinstance(self._values, (bytearray, memoryview, bytes)):
-                self.memview = self._values
-                self._flat = memoryview(self.memview).cast("f")
-            else:
-                # Prefer Rust helper when available; otherwise infer shape and flatten in Python.
-                try:
-                    if tensorops.TENSOROPS_BACKEND_AVAILABLE:
-                        (
-                            self.memview,
-                            inferred_shape,
-                        ) = tensorops_backend.tensor_from_list(self._values)
-                        self._shape = (
-                            tuple(inferred_shape)
-                            if inferred_shape is not None
-                            else None
-                        )
-                        self._flat = memoryview(self.memview).cast("f")
-                    else:
-                        # Python fallback: infer shape from nested lists and flatten
-                        vals = self._values
-                        if vals and isinstance(vals[0], list):
-                            rows = len(vals)
-                            cols = len(vals[0])
-                            self._shape = (rows, cols)
-                            flat_list = [float(x) for row in vals for x in row]
-                        else:
-                            self._shape = (len(vals),)
-                            flat_list = [float(x) for x in vals]
-                        self.memview = None
-                        self._flat = flat_list
-                except Exception:
-                    # As a safe fallback if backend import fails mid-run
-                    vals = self._values
-                    if vals and isinstance(vals[0], list):
-                        rows = len(vals)
-                        cols = len(vals[0])
-                        self._shape = (rows, cols)
-                        self._flat = [float(x) for row in vals for x in row]
-                    else:
-                        self._shape = (len(vals),)
-                        self._flat = [float(x) for x in vals]
-        else:
-            self._flat = None
-        if self.weight:
-            self.requires_grad = True
-        self.capacity = reduce(mul, self._shape, 1) if self._shape is not None else None
-        # Gradients are allocated lazily to reduce peak memory usage.
-        self.grads = None
-
-        # Lazy result distribution (set on OPs by TensorContext.distribute_results).
-        self._pending_kernel_result = None
-        self._pending_kernel_op_index = None
-        self._pending_ctx = None
-
-    def _get_direct_input(self):
-        """Return a cached `tensorops_backend.DirectInput` for this tensor.
-
-        Creating DirectInput copies the whole buffer into a Rust Vec<f32>.
-        In tight recompute loops where kernels are rebuilt each iteration,
-        caching avoids repeatedly copying the same large inputs.
-        """
-
-        if self._direct_input is not None:
-            return self._direct_input
-
-        data = self._flat if self._flat is not None else self._values
-        if data is None:
-            raise ValueError("Cannot create DirectInput for tensor with no host data")
-
-        self._direct_input = tensorops_backend.DirectInput(data, cacheable=self.weight)
-        return self._direct_input
+    # Values
 
     @property
-    def flat(self):
-        if self.is_op and self._pending_kernel_result is not None:
-            # Trigger lazy materialisation on first access
-            _ = self.values
-        return self._flat
-
-    @flat.setter
-    def flat(self, value):
-        self._flat = value
-
-    @property
-    def values(self):
-        # Lazy distribution: populate this op if it has pending backend results.
-        if self.is_op and self._pending_kernel_result is not None:
-            ctx = self._pending_ctx or TensorContext.current_context
-            kernel_result = self._pending_kernel_result
-            op_idx = self._pending_kernel_op_index
-
-            if op_idx is None:
-                raise RuntimeError("Pending kernel op index is missing")
-
-            if ctx is None:
-                raise RuntimeError(
-                    "Cannot materialise pending results without an active TensorContext"
-                )
-
-            cached = ctx._kernel_val_cache.get(id(kernel_result))
-            if cached is None:
-                cached = kernel_result.val
-                ctx._kernel_val_cache[id(kernel_result)] = cached
-
-            result = cached[op_idx]
-
-            if isinstance(result, (bytearray, memoryview, bytes)):
-                self.memview = result
-                self._flat = memoryview(result).cast("f")
-                self._values = result
-            else:
-                self._flat = result
-                self.memview = None
-                self._values = result
-
-            self._pending_kernel_result = None
-            self._pending_kernel_op_index = None
-            self._pending_ctx = None
-        return self._values
+    def values(self) -> np.ndarray:
+        """The values, in this tensor's shape. Computes them if needed. Cannot be written to: assign
+        `tensor.values = ...` instead."""
+        return lazy.read(self.node)
 
     @values.setter
-    def values(self, new_value):
-        # Any value assignment invalidates cached DirectInput.
-        self._direct_input = None
-        if new_value is None:
-            self._values = None
-            self._flat = None
-            self.memview = None
-            return
+    def values(self, new) -> None:
+        self._must_be_input("given values")
+        new = _as_f32(new)
+        flat_is_fine = new.ndim <= 1 and new.size == size(self.shape)
+        if new.shape != self.shape and not flat_is_fine:
+            raise ShapeError(f"values: the tensor has shape {self.shape}, but the data has {new.shape}")
+        self.node = lazy.data(new.reshape(self.shape))
 
-        # Handle binary data directly
-        if isinstance(new_value, (bytearray, memoryview, bytes)):
-            self.memview = new_value
-            self._flat = memoryview(self.memview).cast("f")
-            self._values = new_value
-            if self.shape is None:
-                self.shape = (len(self._flat),)
-            else:
-                expected = reduce(mul, self.shape, 1)
-                if len(self._flat) != expected:
-                    raise ValueError(
-                        f"Value length {len(self._flat)} does not match tensor shape {self.shape} (expected {expected})"
-                    )
-            return
+    def set(self, other: Tensor) -> None:
+        """Takes the value of another tensor, without copying it."""
+        self._must_be_input("given values")
+        if other.shape != self.shape:
+            raise ShapeError(f"set: the tensor has shape {self.shape}, but the other has {other.shape}")
+        lazy.realise([other.node])
+        self.node = lazy.stored(other.node)
 
-        # Fast path: backend outputs are already flat lists. If we already know
-        # the semantic shape, avoid calling tensor_from_list() (which is expensive
-        # for large buffers) just to re-infer a 1D shape.
-        actual_count = None
-        if self.shape is not None and isinstance(new_value, list):
-            expected = reduce(mul, self.shape, 1)
-            if new_value and isinstance(new_value[0], list):
-                # For nested lists (e.g. batched data), validate total element count.
-                actual_count = sum(len(row) for row in new_value)
-            else:
-                actual_count = len(new_value)
-
-            if expected != actual_count:
-                raise ValueError(
-                    f"Value length {actual_count} does not match tensor shape {self.shape} (expected {expected})"
-                )
-
-            # Fast path for already-flat lists.
-            if not new_value or not isinstance(new_value[0], list):
-                self._flat = new_value
-                self.memview = None
-                self._values = new_value
-                return
-
-        memview, inferred_shape = tensorops_backend.tensor_from_list(new_value)
-
-        # If this tensor already has a semantic shape (e.g. Sum / MatMul outputs,
-        # reshape results, etc.), do NOT overwrite it with the backend-inferred
-        # 1D shape coming from a flat list.
-        if self.shape is None:
-            self.shape = inferred_shape
-        else:
-            expected = reduce(mul, self.shape, 1)
-            if actual_count is None:
-                if (
-                    isinstance(new_value, list)
-                    and new_value
-                    and isinstance(new_value[0], list)
-                ):
-                    actual_count = sum(len(row) for row in new_value)
-                else:
-                    actual_count = (
-                        len(new_value) if isinstance(new_value, list) else expected
-                    )
-            if expected != actual_count:
-                raise ValueError(
-                    f"Value length {actual_count} does not match tensor shape {self.shape} (expected {expected})"
-                )
-
-        self._flat = memoryview(memview).cast("f")
-        self.memview = memview
-        self._values = new_value
-
-    def item(self):
-        if self.capacity != 1:
-            raise ValueError(
-                "only one element tensors can be converted to Python scalars"
-            )
-        data = self.flat if self.flat is not None else self.values
-        if data is None:
-            raise ValueError("Tensor has no values")
-        if isinstance(data, (bytearray, memoryview, bytes)):
-            mv = memoryview(data)
-            if mv.format == "f":
-                return mv[0]
-            return mv.cast("f")[0]
-        return data[0]
+    def _must_be_input(self, what: str) -> None:
+        if self.is_op:
+            raise TypeError(f"the result of {type(self).__name__} cannot be {what}; only inputs can")
 
     @property
-    def shape(self):
-        return self._shape
+    def flat(self) -> np.ndarray:
+        return self.values.reshape(-1)
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return self.node.shape
 
     @shape.setter
-    def shape(self, new_shape):
-        if new_shape and self.shape:
-            _ = _check_shape(self.shape, new_shape)
-        self._shape = tuple(new_shape) if new_shape is not None else None
-        # Capacity must always match the shape's total element count.
-        # Keeping a stale capacity causes subtle bugs (e.g. batched tensors
-        # reporting the wrong flattened length during forward/backward).
-        self.capacity = reduce(mul, self._shape, 1) if self._shape is not None else None
+    def shape(self, new) -> None:
+        self._must_be_input("given a shape")
+        self.node = lazy.data(self.values.reshape(_fill_in(self.shape, new)))
 
-    def _alloc_zero_grads(self) -> Tensor:
-        cap = self.capacity
-        if cap is None:
-            if self.shape is not None:
-                cap = reduce(mul, self.shape, 1)
-            elif self.values is not None:
-                cap = len(self.values)
-            else:
-                raise ValueError("Cannot allocate grads for tensor with unknown size")
+    @property
+    def capacity(self) -> int:
+        return size(self.shape)
 
-        g = Tensor(
-            [0.0] * int(cap),
-            requires_grad=False,
-            grad_tensor=True,
-            device=self.device,
-        )
-        if self.shape is not None:
-            g.shape = self.shape
-        return g
+    def compute(self) -> Tensor:
+        """Computes the values now, instead of when they are first read."""
+        lazy.realise([self.node])
+        return self
 
-    def add_grad(self, grad: Tensor) -> None:
-        if grad is None:
-            return
-        # If grad is a lazy op-expression, attempt to materialise it now so
-        # we accumulate concrete numeric buffers for leaf tensors. This
-        # avoids building long chains of unevaluated ops as `.grads` which
-        # are inconvenient for users and comparisons.
-        if getattr(grad, "is_op", False):
-            try:
-                _ = grad.compute()
-            except Exception:
-                pass
-        if self.grads is None:
-            self.grads = grad
+    def item(self) -> float:
+        if self.capacity != 1:
+            raise ValueError(f"item: needs a tensor with one element, got shape {self.shape}")
+        return float(self.flat[0])
+
+    def numpy(self, copy: bool = False) -> np.ndarray:
+        return self.values.copy() if copy else self.values
+
+    def __array__(self, dtype=None, copy=None) -> np.ndarray:
+        return np.array(self.values, dtype=dtype, copy=True if copy else None)
+
+    # Makes `numpy_array * tensor` use the operators below.
+    __array_ufunc__ = None
+
+    def tolist(self, shaped: bool = True) -> list:
+        return (self.values if shaped else self.flat).tolist()
+
+    def head(self, n: int = 10) -> list:
+        return self.flat[:n].tolist()
+
+    def max_value(self) -> float:
+        return float(self.values.max())
+
+    def min_value(self) -> float:
+        return float(self.values.min())
+
+    def __len__(self) -> int:
+        """The number of elements, not of rows."""
+        return self.capacity
+
+    def __iter__(self):
+        return iter(self.values)
+
+    def __getitem__(self, index) -> float:
+        index = index if isinstance(index, tuple) else (index,)
+        if len(index) != len(self.shape):
+            raise IndexError(f"{len(index)} indices for shape {self.shape}; give one for each axis")
+        return float(self.values[index])
+
+    def __repr__(self) -> str:
+        known = f"values={self.values}" if self.node.array is not None else "not computed yet"
+        flags = f"requires_grad={self.requires_grad}, weight={self.weight}"
+        return f"{type(self).__name__}(shape={self.shape}, {known}, {flags})"
+
+    # Saving
+
+    def __getstate__(self) -> dict:
+        state = {k: v for k, v in self.__dict__.items() if k not in ("node", "grads")}
+        if self.node.op == "Const":
+            state["number"] = self.node.arg
         else:
-            # If existing grads is a lazy op, try to materialise that too.
-            # If existing grads is a lazy op, try to materialise that too
-            # only when needed for concrete accumulation below.
-            if getattr(self.grads, "is_op", False):
-                try:
-                    _ = self.grads.compute()
-                except Exception:
-                    pass
-            # If both existing grads and incoming grad are concrete numeric
-            # tensors, accumulate eagerly to produce a concrete Tensor.
-            if not getattr(self.grads, "is_op", False) and not getattr(
-                grad, "is_op", False
-            ):
-                # Extract lists
-                def _to_list(t: Tensor):
-                    data = t.flat if getattr(t, "flat", None) is not None else t.values
-                    if data is None:
-                        return []
-                    if isinstance(data, (bytearray, memoryview, bytes)):
-                        mv = t._flat
-                        if mv is None:
-                            mv = memoryview(data)
-                            mv = mv.cast("f") if mv.format != "f" else mv
-                        return list(mv)
-                    return list(data)
+            state["values"] = self.values
+        return state
 
-                a = _to_list(self.grads)
-                b = _to_list(grad)
-                # broadcasting support for scalar
-                if len(a) != len(b):
-                    if len(a) == 1:
-                        a = a * len(b)
-                    elif len(b) == 1:
-                        b = b * len(a)
-                summed = [float(x + y) for x, y in zip(a, b)]
-                newg = Tensor(summed, requires_grad=False, device=self.device)
-                if getattr(self.grads, "shape", None) is not None:
-                    newg.shape = self.grads.shape
-                self.grads = newg
-            else:
-                self.grads = Add(self.grads, grad)
+    def __setstate__(self, state: dict) -> None:
+        number, values = state.pop("number", None), state.pop("values", None)
+        self.__dict__.update(state)
+        self.node = lazy.data(values) if number is None else const(number)
+        self.grads = None
 
-    def reshape(self, shape) -> ShapeOP:
-        # support -1 reshaping (unknown)
-        shape = (shape,) if isinstance(shape, int) else shape
-        assert (count := shape.count(-1)) <= 1, (
-            f"cannot reshape tensor to shape {shape}"
-        )
-        assert len(self) % abs(reduce(mul, shape)) == 0, f"invalid shape {shape}"
-        dim_size = len(self) // abs(reduce(mul, shape))
-        if count == 1:
-            modified_shape = list(shape)
-            modified_shape[modified_shape.index(-1)] = dim_size
-            shape = tuple(modified_shape)
-        return ShapeOP(self, shape)
-
-    def sum(self, axis=None):
-        if axis is None:
-            # Flatten and sum
-            return Sum(self.reshape((-1,)), 0)
-        return Sum(self, axis)
-
-    def max(self, axis: Optional[int] = None, keepdims: bool = False):
-        data = self.flat if self.flat else self.values
-
-        if not data:
-            raise ValueError("Cannot compute max of empty tensor")
-
-        result_data, result_shape = tensorops_backend.tensor_max(
-            data, list(self.shape), axis
-        )
-
-        # If axis is None, return scalar
-        if axis is None:
-            return memoryview(result_data).cast("f")[0]
-
-        # Handle keepdims
-        if keepdims:
-            # Insert dimension of size 1 at the reduced axis
-            axis_idx = axis if axis >= 0 else len(self.shape) + axis
-            result_shape = list(result_shape)
-            result_shape.insert(axis_idx, 1)
-            result_shape = tuple(result_shape)
-        else:
-            result_shape = tuple(result_shape)
-
-        # Return as Tensor
-        result = Tensor(result_data, requires_grad=False, device=self.device)
-        result.shape = result_shape
-        return result
-
-    def min(self, axis: Optional[int] = None, keepdims: bool = False):
-        data = self.flat if self.flat else self.values
-
-        if not data:
-            raise ValueError("Cannot compute min of empty tensor")
-
-        result_data, result_shape = tensorops_backend.tensor_min(
-            data, list(self.shape), axis
-        )
-
-        # If axis is None, return scalar
-        if axis is None:
-            return memoryview(result_data).cast("f")[0]
-
-        # Handle keepdims
-        if keepdims:
-            # Insert dimension of size 1 at the reduced axis
-            axis_idx = axis if axis >= 0 else len(self.shape) + axis
-            result_shape = list(result_shape)
-            result_shape.insert(axis_idx, 1)
-            result_shape = tuple(result_shape)
-        else:
-            result_shape = tuple(result_shape)
-
-        # Return as Tensor
-        result = Tensor(result_data, requires_grad=False, device=self.device)
-        result.shape = result_shape
-        return result
-
-    def expand(self, shape):
-        # Broadcast/expand along singleton dimensions.
-        # Fast-path uses Rust backend when available.
-        current_shape = self.shape
-        if current_shape is None:
-            raise ValueError("Cannot expand a tensor with unknown shape")
-        shape = tuple(shape)
-        if len(shape) != len(current_shape):
-            raise ValueError(
-                "Expand requires same number of dimensions (use reshape/unsqueeze first)"
-            )
-
-        for s_curr, s_new in zip(current_shape, shape):
-            if s_curr != 1 and s_curr != s_new:
-                raise ValueError(f"Cannot expand {current_shape} to {shape}")
-
-        if shape == current_shape:
-            return self
-
-        # Lazy path: if we're building a graph (or don't have values yet), defer
-        # expansion until execution.
-        if TensorContext.current_context is not None or (
-            self.values is None and self.flat is None
-        ):
-            return ExpandOP(self, shape)
-
-        data = self.flat if self.flat is not None else self.values
-        if data is None:
-            raise ValueError("Cannot expand tensor without values")
-
-        # Fast path: run OpenCL expand kernel directly when not building a graph.
-        # This avoids the CPU tensor_expand helper (and its host-side loops).
-        try:
-            template = tensorops_backend.get_kernel_source_by_name("VecExpandTemplate")
-        except Exception:
-            template = None
-
-        if template:
-            # Build row-major strides
-            src_shape = list(current_shape)
-            tgt_shape = list(shape)
-
-            src_strides = [1] * len(src_shape)
-            stride = 1
-            for i in range(len(src_shape) - 1, -1, -1):
-                src_strides[i] = stride
-                stride *= int(src_shape[i])
-
-            tgt_strides = [1] * len(tgt_shape)
-            stride = 1
-            for i in range(len(tgt_shape) - 1, -1, -1):
-                tgt_strides[i] = stride
-                stride *= int(tgt_shape[i])
-
-            rank = len(tgt_shape)
-            kernel_name = f"VecExpand_r{rank}"
-
-            import re
-
-            custom_src = re.sub(
-                r"#define\s+RANK\s+\d+",
-                f"#define RANK {rank}",
-                template,
-                count=1,
-            )
-            custom_src = re.sub(
-                r"__kernel\s+void\s+VecExpandTemplate",
-                f"__kernel void {kernel_name}",
-                custom_src,
-                count=1,
-            )
-
-            # Prefer passing a buffer-like object into DirectInput to hit the fast
-            # buffer-protocol path in the Rust extension.
-            src_buf = data
-            if isinstance(src_buf, (bytearray, bytes)):
-                src_buf = memoryview(src_buf).cast("f")
-
-            k = tensorops_backend.KernelTensorOps(
-                kernel_type=tensorops_backend.KernelType.custom(kernel_name),
-                kernel_id=0,
-                num_output_bufs=1,
-                custom_kernel_src=custom_src,
-                inputs=[
-                    tensorops_backend.DirectInput(src_buf),
-                    tensorops_backend.DirectInput([float(x) for x in src_shape]),
-                    tensorops_backend.DirectInput([float(x) for x in src_strides]),
-                    tensorops_backend.DirectInput([float(x) for x in tgt_shape]),
-                    tensorops_backend.DirectInput([float(x) for x in tgt_strides]),
-                ],
-                scalar_inputs=None,
-                work_size_override=int(reduce(mul, tgt_shape, 1)),
-            )
-            res = rt.execute_graph([k])
-            out_bytes = res[0].val[0]
-            out = Tensor(
-                out_bytes, requires_grad=self.requires_grad, device=self.device
-            )
-            out.shape = tuple(tgt_shape)
-            return out
-
-        # Fallback Python implementation
-        new_capacity = reduce(mul, shape, 1)
-        new_values = [0.0] * new_capacity
-
-        src_strides = [1] * len(current_shape)
-        stride = 1
-        for i in range(len(current_shape) - 1, -1, -1):
-            src_strides[i] = stride
-            stride *= current_shape[i]
-
-        tgt_strides = [1] * len(shape)
-        stride = 1
-        for i in range(len(shape) - 1, -1, -1):
-            tgt_strides[i] = stride
-            stride *= shape[i]
-
-        # Iterate over all elements in target
-        # Note: This is slow for large tensors
-        for i in range(new_capacity):
-            src_flat_idx = 0
-            for dim in range(len(shape)):
-                coord = (i // tgt_strides[dim]) % shape[dim]
-                src_coord = 0 if current_shape[dim] == 1 else coord
-                src_flat_idx += src_coord * src_strides[dim]
-            new_values[i] = data[src_flat_idx]
-
-        return Tensor(
-            new_values, requires_grad=self.requires_grad, device=self.device
-        ).reshape(shape)
-
-    def permute(self, dims):
-        assert len(dims) == len(self.shape), "Permute dims must match tensor dims"
-        return PermuteOP(self, dims)
-
-    def save(self, path: str):
-        """
-        Saves a `tensorops.tensor.Tensor` to a `.pkl` file given a binary file `open()` handle.
-
-        Passing an instance of the file handle would allow for repeated insertion and saving `tensor.tensor.Tensor` to a `.pkl` file
-
-        Args:
-            path (str): file path to save the pickle instance
-        """
-
+    def save(self, path) -> None:
+        """Saves the tensor and everything it is computed from. Gradients are left out."""
         with open(path, "wb") as f:
             pickle.dump(self, f)
 
     @staticmethod
-    def load(path: str):
-        """
-        Loads a single `tensorops.tensor.Tensor()` or a generator of `tensorops.tensor.Tensor()`.
-
-        Args:
-            path (str): The file path from which to load the node(s).
-
-        Returns:
-            Tensor: The loaded tensor
-        """
+    def load(path) -> Tensor:
+        """Only load files you trust: a pickle can run code."""
         with open(path, "rb") as f:
-            data = pickle.load(f)
-        return data
+            return pickle.load(f)
 
-    def flatten(self) -> None:
-        self.shape = (self.capacity,)
+    # Gradients
 
-    def _to_tensor_on_device(self, value, *, requires_grad: bool = False) -> Tensor:
-        return (
-            value
-            if isinstance(value, Tensor)
-            else Tensor(value, requires_grad=requires_grad, device=self.device)
-        )
+    def backward(self) -> None:
+        """Adds the gradient of this tensor to the `grads` of everything it was made from."""
+        if self.capacity != 1:
+            raise RuntimeError(f"backward: needs a tensor with one element, got shape {self.shape}")
+        if not _backward([self], accumulate=True):
+            raise RuntimeError("backward: nothing this was made from has requires_grad=True")
 
-    def __add__(self, other) -> Add:
-        return Add(self, self._to_tensor_on_device(other, requires_grad=False))
-
-    def __radd__(self, other) -> Add:
-        return Add(self._to_tensor_on_device(other, requires_grad=False), self)
-
-    def __sub__(self, other) -> Sub:
-        return Sub(self, self._to_tensor_on_device(other, requires_grad=False))
-
-    def __rsub__(self, other) -> Sub:
-        return Sub(self._to_tensor_on_device(other, requires_grad=False), self)
-
-    def __mul__(self, other) -> ElementMul:
-        return ElementMul(self, self._to_tensor_on_device(other, requires_grad=False))
-
-    def __rmul__(self, other) -> ElementMul:
-        return ElementMul(self._to_tensor_on_device(other, requires_grad=False), self)
-
-    def __neg__(self) -> ElementMul:
-        return ElementMul(self, self._to_tensor_on_device(-1, requires_grad=False))
-
-    def __truediv__(self, other) -> Div:
-        return Div(self, self._to_tensor_on_device(other, requires_grad=False))
-
-    def __rtruediv__(self, other) -> Div:
-        return Div(self._to_tensor_on_device(other, requires_grad=False), self)
-
-    def __matmul__(self, other) -> Tensor:
-        other = self._to_tensor_on_device(other)
-
-        shape_a = self.shape
-        shape_b = other.shape
-
-        assert len(shape_a) >= 2 and len(shape_b) >= 2
-
-        M = shape_a[-2]
-        K = shape_a[-1]
-        K2 = shape_b[-2]
-        N = shape_b[-1]
-
-        assert K == K2, f"MatMul shape mismatch: {shape_a} vs {shape_b}"
-
-        # Handle batch broadcasting
-        batch_a = shape_a[:-2]
-        batch_b = shape_b[:-2]
-
-        # Simple batch broadcasting check (naive)
-        if batch_a != batch_b:
-            # If one is empty, use the other
-            if not batch_a:
-                batch_dims = batch_b
-            elif not batch_b:
-                batch_dims = batch_a
-            else:
-                # Assume they match for now or raise error
-                assert batch_a == batch_b, "Batch dims must match for now"
-                batch_dims = batch_a
+    def add_grad(self, grad: Tensor | None) -> None:
+        if grad is None:
+            return
+        if self.grads is None:
+            self.grads = grad
         else:
-            batch_dims = batch_a
+            self.grads = Tensor._of(apply("Add", self.grads.node, grad.node), self.device)
 
-        # Broadcast A
-        if len(batch_a) < len(batch_dims):
-            # Prepend 1s
-            diff = len(batch_dims) - len(batch_a)
-            new_shape = (1,) * diff + self.shape
-            a_reshaped = self.reshape(new_shape)
-            a_expanded = a_reshaped.expand(tuple(list(batch_dims) + [M, K]))
-        elif batch_a != batch_dims:
-            # Same rank but different sizes (e.g. (1, M, K) vs (10, M, K))
-            a_expanded = self.expand(tuple(list(batch_dims) + [M, K]))
-        else:
-            a_expanded = self
+    def seed_grad(self, seed: float) -> None:
+        self.grads = Tensor._of(const(float(seed), self.shape), self.device)
 
-        # Broadcast B
-        if len(batch_b) < len(batch_dims):
-            diff = len(batch_dims) - len(batch_b)
-            new_shape = (1,) * diff + other.shape
-            b_reshaped = other.reshape(new_shape)
-            b_expanded = b_reshaped.expand(tuple(list(batch_dims) + [K, N]))
-        elif batch_b != batch_dims:
-            b_expanded = other.expand(tuple(list(batch_dims) + [K, N]))
-        else:
-            b_expanded = other
-
-        return MatMul(a_expanded, b_expanded)
-
-    def __rmatmul__(self, other) -> Tensor:
-        other = self._to_tensor_on_device(other)
-        return other.__matmul__(self)
-
-    def __pow__(self, other) -> Pow:
-        return Pow(self, self._to_tensor_on_device(other, requires_grad=False))
-
-    def __rpow__(self, other) -> Pow:
-        return Pow(self._to_tensor_on_device(other, requires_grad=False), self)
-
-    def exp(self) -> Pow:
-        return Pow(self._to_tensor_on_device(math.e, requires_grad=False), self)
-
-    def log(self, base: float | Tensor = math.e):
-        return GenericLog(
-            base
-            if isinstance(base, Tensor)
-            else self._to_tensor_on_device(base, requires_grad=False),
-            self,
-        )
-
-    def detach(self):
+    def detach(self) -> Tensor:
         return StopGrad(self)
 
+    def to(self, device) -> Tensor:
+        self.device = usable(device)
+        return self
+
+    # Arithmetic
+
+    def __add__(self, other):
+        return Add(self, self._operand(other))
+
+    def __radd__(self, other):
+        return Add(self._operand(other), self)
+
+    def __sub__(self, other):
+        return Sub(self, self._operand(other))
+
+    def __rsub__(self, other):
+        return Sub(self._operand(other), self)
+
+    def __mul__(self, other):
+        return ElementMul(self, self._operand(other))
+
+    def __rmul__(self, other):
+        return ElementMul(self._operand(other), self)
+
+    def __truediv__(self, other):
+        return Div(self, self._operand(other))
+
+    def __rtruediv__(self, other):
+        return Div(self._operand(other), self)
+
+    def __pow__(self, other):
+        return Pow(self, self._operand(other))
+
+    def __rpow__(self, other):
+        return Pow(self._operand(other), self)
+
+    def __matmul__(self, other):
+        return MatMul(self, self._operand(other))
+
+    def __rmatmul__(self, other):
+        return MatMul(self._operand(other), self)
+
+    def __neg__(self):
+        return self * -1
+
+    def __abs__(self):
+        return Abs(self)
+
+    def exp(self):
+        return Exp(self)
+
+    def log(self, base: float | Tensor = math.e):
+        return GenericLog(self._operand(base), self)
+
     def log10(self):
-        return GenericLog(self._to_tensor_on_device(10, requires_grad=False), self)
+        return self.log(10)
 
     def log2(self):
-        return GenericLog(self._to_tensor_on_device(2, requires_grad=False), self)
+        return self.log(2)
 
-    def sin(self) -> Sin:
+    def sin(self):
         return Sin(self)
 
-    def cos(self) -> Cos:
+    def cos(self):
         return Cos(self)
 
-    def tanh(self) -> Tanh:
+    def tanh(self):
         return Tanh(self)
 
-    def relu(self) -> LeakyReLU:
-        return LeakyReLU(self, 0.0)
-
-    def leaky_relu(self, leaky_grad: float | Tensor | list = 0.01) -> LeakyReLU:
-        return LeakyReLU(self, leaky_grad)
-
     def sigmoid(self):
-        return 1 / (1 + math.e ** (-self))
-
-    def softmax(self, axis: int = -1):
-        """Numerically stable softmax along `axis`.
-
-        Uses the standard max-shift trick for stability and preserves shape.
-        """
-        shape = self.shape
-        assert shape is not None and len(shape) > 0, "Softmax requires known shape"
-        if axis < 0:
-            axis += len(shape)
-
-        # Row-wise max for stability (reduce along axis)
-        max_vals = Max(self, axis=axis).detach()
-        # Reshape reduced tensor to insert singleton dim at `axis`, then expand
-        reshaped = max_vals.reshape(
-            tuple(list(shape[:axis]) + [1] + list(shape[axis + 1 :]))
-        )
-        max_expanded = reshaped.expand(shape)
-
-        shifted = self - max_expanded
-        exp_vals = shifted.exp()
-        sum_exp = exp_vals.sum(axis=axis)
-        sum_reshaped = sum_exp.reshape(
-            tuple(list(shape[:axis]) + [1] + list(shape[axis + 1 :]))
-        )
-        sum_expanded = sum_reshaped.expand(shape)
-        return exp_vals / sum_expanded
-
-    def ramp(self):
-        """Ramp (alias for ReLU)."""
-        return self.relu()
+        return Sigmoid(self)
 
     def softplus(self):
-        """Softplus activation: log(1 + exp(x))."""
-        return (self.exp() + Tensor(1.0, requires_grad=False, device=self.device)).log()
+        """log(1 + exp(x))"""
+        return Softplus(self)
 
-    def argmax(self, axis: Optional[int] = None, keepdims: bool = False):
-        """Argmax along axis. Returns Python int when axis is None; otherwise a Tensor of indices."""
-        data = self.flat if self.flat else self.values
-        if not data:
-            raise ValueError("Cannot compute argmax of empty tensor")
+    def relu(self):
+        return LeakyReLU(self, 0.0)
 
+    ramp = relu
+
+    def leaky_relu(self, leaky_grad: float | Tensor | list = 0.01):
+        return LeakyReLU(self, leaky_grad)
+
+    def softmax(self, axis: int = -1):
+        axis = _axis("Softmax", axis, self.shape)
+        kept = self.shape[:axis] + (1,) + self.shape[axis + 1 :]
+        # Taking off the largest value changes nothing, but keeps exp from overflowing.
+        exps = (self - Max(self, axis).detach().reshape(kept)).exp()
+        return exps / exps.sum(axis).reshape(kept)
+
+    # Reductions
+
+    def sum(self, axis: int | None = None):
+        return Sum(self.reshape(-1), 0) if axis is None else Sum(self, axis)
+
+    def max(self, axis: int | None = None, keepdims: bool = False):
+        """The largest value as a float, or a tensor of the largest along one axis."""
+        return self.max_value() if axis is None else self._along(Max, axis, keepdims)
+
+    def min(self, axis: int | None = None, keepdims: bool = False):
+        return self.min_value() if axis is None else self._along(Min, axis, keepdims)
+
+    def _along(self, op, axis, keepdims):
+        out = op(self, axis)
+        return out.unsqueeze(out.axis) if keepdims else out
+
+    def argmax(self, axis: int | None = None, keepdims: bool = False):
+        """The position of the largest value as an int, or a tensor of positions along one axis."""
         if axis is None:
-            # Global argmax index
-            if isinstance(data, (bytearray, memoryview, bytes)):
-                mv = self._flat
-                if mv is None:
-                    mv = memoryview(data)
-                    mv = mv.cast("f") if mv.format != "f" else mv
-                max_idx = max(range(len(mv)), key=lambda i: mv[i])
-                return int(max_idx)
-            max_idx = max(range(len(data)), key=lambda i: data[i])
-            return int(max_idx)
+            return int(self.values.argmax())
+        found = self.values.argmax(axis, keepdims=keepdims)
+        return Tensor(found, requires_grad=False, device=self.device)
 
-        shape = self.shape
-        if shape is None:
-            raise ValueError("Argmax requires known shape")
+    # Shapes
 
-        import numpy as np
+    def reshape(self, shape):
+        return ShapeOP(self, shape)
 
-        if isinstance(data, (bytearray, memoryview, bytes)):
-            mv = self._flat
-            if mv is None:
-                mv = memoryview(data)
-                mv = mv.cast("f") if mv.format != "f" else mv
-            arr = np.frombuffer(cast(memoryview, mv), dtype=np.float32).reshape(shape)
-        else:
-            arr = np.asarray(data, dtype=np.float32).reshape(shape)
+    def expand(self, shape):
+        return self if tuple(shape) == self.shape else ExpandOP(self, shape)
 
-        idx = np.argmax(arr, axis=axis)
-        if keepdims:
-            idx = np.expand_dims(idx, axis=axis)
-        idx_list = idx.tolist()
-        out = Tensor(idx_list, requires_grad=False, device=self.device)
-        out.shape = tuple(idx.shape)
-        return out
+    def permute(self, dims):
+        return PermuteOP(self, dims)
 
-    def to(self, device):
-        """Transfer tensor to a different device.
+    def flatten(self) -> None:
+        """Changes this tensor itself. `reshape(-1)` returns a new one."""
+        self.shape = (self.capacity,)
 
-        Currently a no-op for single-device execution.
-        In multi-device setups, this would trigger data movement.
-        """
-        self.device = device
-        return self
+    def squeeze(self, dim: int = 0):
+        dim = _axis("Squeeze", dim, self.shape)
+        if self.shape[dim] != 1:
+            raise ShapeError(f"Squeeze: axis {dim} of shape {self.shape} does not have size 1")
+        return self.reshape(self.shape[:dim] + self.shape[dim + 1 :])
 
-    def seed_grad(self, seed: int) -> None:
-        # Seed gradients without forcing value materialisation.
-        cap = self.capacity
-        if cap is None:
-            vals = self.values
-            if not vals:
-                raise ValueError(
-                    f"Cannot seed gradient, the tensor must not be empty! {self}"
-                )
-            cap = len(vals)
+    def unsqueeze(self, dim: int = 0):
+        dim = _axis("Unsqueeze", dim, self.shape + (1,))
+        return self.reshape(self.shape[:dim] + (1,) + self.shape[dim:])
 
-        target_shape = tuple(self.shape) if self.shape is not None else (int(cap),)
-        cap = int(cap)
 
-        # Reuse existing grad tensor if it's already the right constant.
-        if (
-            self.grads is not None
-            and getattr(self.grads, "capacity", None) == cap
-            and getattr(self.grads, "shape", None) == target_shape
-            and getattr(self.grads, "_seed_value", None) == seed
-        ):
-            return
+# Making tensors
 
-        # Context-level cache to reuse large constant seed buffers across backward() calls.
-        ctx = TensorContext.current_context
-        cache = getattr(ctx, "_seed_grad_cache", None) if ctx is not None else None
-        cache_key = (seed, target_shape)
-        if cache is not None and cache_key in cache:
-            self.grads = cache[cache_key]
-            return
 
-        # Fast path: allocate the constant buffer in Rust (no Python list, no recursive flatten).
-        if tensorops.TENSOROPS_BACKEND_AVAILABLE:
-            memview, _ = tensorops_backend.tensor_full(float(seed), list(target_shape))
-            grad_t = Tensor(
-                memview,
-                requires_grad=False,
-                grad_tensor=True,
-                device=self.device,
-            )
-            grad_t.shape = target_shape
-        else:
-            # Fallback path if backend is not available
-            def mk_list(shape, val):
-                if not shape:
-                    return [val]
-                if len(shape) == 1:
-                    return [val] * shape[0]
-                return [mk_list(shape[1:], val) for _ in range(shape[0])]
+def zeros(shape, device=None) -> Tensor:
+    return Tensor(np.zeros(shape, np.float32), requires_grad=False, device=device)
 
-            grad_t = Tensor(
-                mk_list(target_shape, float(seed)),
-                requires_grad=False,
-                grad_tensor=True,
-                device=self.device,
-            )
-        grad_t._seed_value = seed
-        self.grads = grad_t
-        if cache is not None:
-            cache[cache_key] = grad_t
 
-    def squeeze(self):
-        assert self.shape[0] == 1, f"Cannot squeeze tensor shaped {self.shape}"
-        modify_shape = list(self.shape)
-        modify_shape.remove(0)
-        return ShapeOP(self, tuple(modify_shape))
+def ones(shape, device=None) -> Tensor:
+    return Tensor(np.ones(shape, np.float32), requires_grad=False, device=device)
 
-    def unsqueeze(self, dim=0):
-        assert dim >= -1 and dim <= len(self.shape), (
-            f"Cannot unsqueeze tensor shaped {self.shape} at dim {dim}, expected values from [-1,{len(self.shape)}]"
-        )
-        modify_shape = list(self.shape)
-        modify_shape.insert(dim, 1)
-        return ShapeOP(self, tuple(modify_shape))
 
-    def __repr__(self) -> str:
-        return f"{type(self).__name__}(shape={self.shape}, values={self.values}, requires_grad={self.requires_grad}, weight={self.weight})"
-
-    def __len__(self) -> int:
-        # Avoid forcing lazy materialisation.
-        if self._flat is not None:
-            return len(self._flat)
-        if self.capacity is not None:
-            return self.capacity
-        if self._values is not None:
-            return len(self._values)
-        return 0
-
-    def __list__(self) -> list:
-        return self.values if self.values else []
-
-    def __getitem__(self, idx):
-        idx = (idx,) if isinstance(idx, int) else idx
-        assert len(idx) == len(self.shape), (
-            "Index dimensions must match tensor dimensions"
-        )
-
-        flat_idx = 0
-        stride = 1
-        for i in range(len(self.shape) - 1, -1, -1):
-            assert idx[i] < self.shape[i], (
-                f"Index {idx[i]} exceeds tensor dimension {self.shape[i]}"
-            )
-            flat_idx += idx[i] * stride
-            stride *= self.shape[i]
-
-        return self.flat[flat_idx]
-
-    def __iter__(self):
-        return iter(self.values if self.values else [])
-
-    def max_value(self):
-        return max(self.flat if self.flat else self.values)
-
-    def min_value(self):
-        return min(self.flat if self.flat else self.values)
-
-    # Ergonomic accessors
-    def tolist(self, shaped: bool = True) -> list:
-        """Return tensor contents as a Python list.
-
-        - When `shaped=True` and `self.shape` is known, returns a nested list
-          matching the tensor's shape.
-        - When `shaped=False` or shape is unknown, returns a flat list.
-        - Works transparently whether the underlying storage is a Python list
-          or a bytes-like buffer (memoryview/bytearray/bytes).
-        """
-        # materialise pending backend results if needed
-        data = self.flat if self.flat is not None else self.values
-        if data is None:
-            return []
-
-        # Handle bytes-like efficiently
-        if isinstance(data, (bytearray, memoryview, bytes)):
-            mv = self._flat
-            if mv is None:
-                mv = memoryview(data)
-                # Ensure float view for element access
-                mv = mv.cast("f") if mv.format != "f" else mv
-
-            if shaped and self.shape is not None:
-                try:
-                    import numpy as np  # local import to avoid hard dependency at module import
-
-                    arr = np.frombuffer(cast(memoryview, mv), dtype=np.float32)
-                    shaped_arr = arr.reshape(self.shape)
-                    return cast(list, shaped_arr.tolist())
-                except Exception:
-                    # Fallback: flat list if numpy reshape fails/unavailable
-                    pass
-            return list(mv)
-
-        # Python list path
-        if shaped and self.shape is not None:
-            try:
-                import numpy as np
-
-                arr = np.asarray(data, dtype=np.float32)
-                return arr.reshape(self.shape).tolist()
-            except Exception:
-                pass
-        return list(data)
-
-    def numpy(self, copy: bool = False):
-        """Return a NumPy array view of the tensor.
-
-        - When `copy=False` and the tensor is backed by a bytes-like buffer,
-          returns a zero-copy `numpy.frombuffer` view (fast, memory-efficient).
-        - Otherwise returns a regular `numpy.array` copy.
-        - Reshapes to `self.shape` when available.
-        """
-        data = self.flat if self.flat is not None else self.values
-        if data is None:
-            raise ValueError("Tensor has no values")
-
-        import numpy as np
-
-        if isinstance(data, (bytearray, memoryview, bytes)) and not copy:
-            mv = self._flat
-            if mv is None:
-                mv = memoryview(data)
-                mv = mv.cast("f") if mv.format != "f" else mv
-            arr = np.frombuffer(cast(memoryview, mv), dtype=np.float32)
-        else:
-            if isinstance(data, (bytearray, memoryview, bytes)):
-                # Ensure conversion to list for consistent dtype/shape handling
-                base = list(memoryview(data).cast("f"))
-            else:
-                base = data
-            arr = np.array(base, dtype=np.float32)
-
-        if self.shape is not None:
-            try:
-                arr = arr.reshape(self.shape)
-            except Exception:
-                # If reshape fails, return flat array as a safe fallback
-                pass
-        return arr
-
-    def head(self, n: int = 10) -> list:
-        """Return the first `n` elements as a simple Python list.
-
-        Useful for quick inspection without printing large buffers.
-        Returns a flat list regardless of tensor shape.
-        """
-        data = self.flat if self.flat is not None else self.values
-        if data is None:
-            return []
-        if isinstance(data, (bytearray, memoryview, bytes)):
-            mv = self._flat
-            if mv is None:
-                mv = memoryview(data)
-                mv = mv.cast("f") if mv.format != "f" else mv
-            return list(mv[:n])
-        return list(data[:n])
-
-    def compute(self):
-        """materialise this tensor's values without requiring an explicit TensorContext.
-
-        Returns self for convenient chaining (e.g., `tensor.compute().tolist()`).
-        """
-        # Already materialised
-        if self._values is not None or self._flat is not None:
-            return self
-
-        # Leaf tensor with no op
-        if not getattr(self, "is_op", False):
-            return self
-
-        # If lazy backend results are attached, accessing `values` will populate buffers
-        if getattr(self, "_pending_kernel_result", None) is not None:
-            _ = self.values
-            return self
-
-        # Try current context if this op belongs to it
-        ctx = TensorContext.current_context
-        if ctx is not None:
-            try:
-                if self in ctx.ops:
-                    # Build a minimal temporary context that contains only the
-                    # upstream ops/operands required to materialise `self`.
-                    tmp_ctx = TensorContext(device=ctx.device)
-                    visited_ops = set()
-                    visited_leaves = set()
-
-                    def _collect_upstream_local(t):
-                        if not isinstance(t, OP):
-                            if t not in visited_leaves:
-                                visited_leaves.add(t)
-                                tmp_ctx.add_operands(t)
-                            return
-                        if t in visited_ops:
-                            return
-                        for p in getattr(t, "parents", []) or []:
-                            _collect_upstream_local(p)
-                        visited_ops.add(t)
-                        tmp_ctx.add_op(t)
-
-                    _collect_upstream_local(self)
-                    # Execute only the minimal upstream graph.
-                    tmp_ctx.forward(recompute=False)
-                    _ = self.values
-                    return self
-            except Exception:
-                pass
-
-        # Build minimal temporary context: collect upstream ops and execute
-        tmp_ctx = TensorContext(device=self.device)
-        visited_ops = set()
-        visited_leaves = set()
-
-        def _collect_upstream(t):
-            if not isinstance(t, OP):
-                if t not in visited_leaves:
-                    visited_leaves.add(t)
-                    tmp_ctx.add_operands(t)
-                return
-            if t in visited_ops:
-                return
-            for p in getattr(t, "parents", []) or []:
-                _collect_upstream(p)
-            visited_ops.add(t)
-            tmp_ctx.add_op(t)
-
-        _collect_upstream(self)
-        tmp_ctx.forward(recompute=False)
-        _ = self.values
-        return self
+def eye(shape, device=None) -> Tensor:
+    rows, columns = shape if len(shape) == 2 else (shape[0], shape[0])
+    return Tensor(np.eye(rows, columns, dtype=np.float32), requires_grad=False, device=device)
 
 
 class Repeat(Tensor):
+    """One value, or values that broadcast, repeated to fill a shape."""
+
     def __init__(self, val, shape, device=None) -> None:
-        super().__init__(val, device=device)
-        self.shape = shape
-
-    def __repr__(self) -> str:
-        return f"{type(self).__name__}(shape={self.shape}, values={self.values})"
+        super().__init__(np.broadcast_to(_as_f32(val), shape), device=device)
 
 
-# Helper Functions for Tensors
-def repeat(val, shape, device=None):
+def repeat(val, shape, device=None) -> Tensor:
     return Repeat(val, shape, device=device)
 
 
-def zeros(shape, device=None):
-    cap = reduce(mul, shape, 1)
-    t = Tensor([0.0] * cap, requires_grad=False, device=device)
-    t.shape = shape
-    return t
+# Helpers for shapes
 
 
-def ones(shape, device=None):
-    cap = reduce(mul, shape, 1)
-    t = Tensor([1.0] * cap, requires_grad=False, device=device)
-    t.shape = shape
-    return t
+def _axis(name: str, axis: int, shape) -> int:
+    if not -len(shape) <= axis < len(shape):
+        raise ShapeError(f"{name}: axis {axis} is out of range for shape {tuple(shape)}")
+    return axis % len(shape)
 
 
-def eye(shape, device=None):
-    assert len(shape) == 2 or len(shape) == 1, "shape must be 2D or 1D"
-    if len(shape) == 1:
-        n = shape[0]
-        rows, cols = n, n
+def _fill_in(old, new) -> tuple[int, ...]:
+    """The new shape, with -1 replaced by whatever makes the sizes match."""
+    new = (int(new),) if isinstance(new, (int, np.integer)) else tuple(int(d) for d in new)
+    known = size(d for d in new if d != -1)
+    fits = min(new, default=0) >= -1 and new.count(-1) <= 1
+    if fits and -1 in new:
+        fits = known != 0 and size(old) % known == 0
+        filled = tuple(size(old) // known if d == -1 else d for d in new) if fits else new
     else:
-        rows, cols = shape
+        filled = new
+    if not fits or size(filled) != size(old):
+        raise ShapeError(f"Reshape: {old} and {new} hold different numbers of elements")
+    return filled
 
-    cap = rows * cols
-    flat = [1.0 if (i % cols) == (i // cols) else 0.0 for i in range(cap)]
-    t = Tensor(flat, requires_grad=False, device=device)
-    t.reshape((rows, cols))
-    return t
+
+def _broadcast(x: Node, shape) -> Node:
+    if x.shape == shape:
+        return x
+    if x.op == "Const":
+        return const(x.arg, shape, x.dtype)
+    wide = (1,) * (len(shape) - len(x.shape)) + x.shape
+    x = x if wide == x.shape else apply("Reshape", x, arg=wide)
+    return x if wide == shape else apply("Expand", x, arg=shape)
+
+
+def _common_shape(a, b):
+    """The shape two shapes broadcast to by NumPy's rules, or None."""
+    if a == b or not b:
+        return a
+    if not a:
+        return b
+    try:
+        return np.broadcast_shapes(a, b)
+    except ValueError:
+        return None
+
+
+# Helpers that make nodes
+
+
+def _scale(x: Node, by: float) -> Node:
+    return apply("Mul", x, const(by, x.shape))
+
+
+def _shift(x: Node, by: float) -> Node:
+    return apply("Add", x, const(by, x.shape))
+
+
+def _abs(x: Node) -> Node:
+    return apply("Max", x, _scale(x, -1.0))  # The slope at 0 is 0, because the two sides share it.
+
+
+def _negative(x: Node) -> Node:
+    return apply("Lt", x, const(0.0, x.shape))
+
+
+def _positive(x: Node) -> Node:
+    return apply("Lt", const(0.0, x.shape), x)
+
+
+# Operators
 
 
 class OP(Tensor):
-    def __init__(self, operands, requires_grad, weight) -> None:
-        self.parents = [operands]
-        self.parent_data_tensors = all(parent.values for parent in operands)
+    """A calculation on other tensors. Subclasses say how in `build`."""
 
-        device_candidates = {
-            getattr(parent, "device", None) for parent in operands if parent is not None
-        }
-        device_candidates.discard(None)
-        if len(device_candidates) > 1:
-            device_list = ", ".join(sorted(str(d) for d in device_candidates))
-            raise ValueError(f"{type(self).__name__} cannot mix devices: {device_list}")
-        parent_device = next(iter(device_candidates), None)
+    is_op = True
 
-        def _unwrap_shapeop(t: Tensor) -> Tensor:
-            # ShapeOP is a view/metadata op; treat it as transparent for fusion decisions.
-            while type(t).__name__ == "ShapeOP":
-                t = getattr(t, "tensor1", t)
-            return t
-
-        self.fusable_op = all(
-            _unwrap_shapeop(parent).enable_fusion for parent in operands
-        )  # whether the kernel would exclude the op from being fused
-        self.available_during_exec = False
-        super().__init__(
-            None,
-            requires_grad=requires_grad,
-            weight=weight,
-            is_op=True,
-            device=parent_device,
-        )
-
-        self.scalar_operands = []
-
+    def __init__(self, *parents: Tensor) -> None:
+        self.parents = list(parents)
+        devices = {p.device for p in parents}
+        if len(devices) > 1:
+            names = ", ".join(sorted(d.name for d in devices))
+            raise ValueError(f"{type(self).__name__} cannot mix devices: {names}")
+        [self.device] = devices
+        self.weight = False
+        self._grads = self._grads_from = None
+        self.rebuild()
         if TensorContext.current_context is not None:
             TensorContext.current_context.add_op(self)
-            if operands not in TensorContext.current_context.operands:
-                TensorContext.current_context.add_operands(operands)
 
-    @abstractmethod
-    def get_grad(self) -> None: ...
+    def build(self, *src: Node) -> Node:
+        raise NotImplementedError
 
-    def __repr__(self) -> str:
-        display = f"requires_grad={self.requires_grad}, weight={self.weight}, self.shape={self.shape}"
-        return f"{type(self).__name__}({display})"
+    def rebuild(self) -> None:
+        """Computes this from what its inputs are now."""
+        self.used = tuple(p.node for p in self.parents)
+        self.node = self.build(*self.used)
+        self.requires_grad = any(p.requires_grad for p in self.parents)
+
+    @property
+    def node(self) -> Node:
+        if self._node is None:  # Just loaded from a file.
+            self.rebuild()
+        return self._node
+
+    @node.setter
+    def node(self, node: Node) -> None:
+        self._node = node
+
+    @property
+    def tensor1(self) -> Tensor:
+        return self.parents[0]
+
+    @property
+    def tensor2(self) -> Tensor:
+        return self.parents[1]
+
+    # Most people never read these, so they are only worked out when asked for.
+    @property
+    def grads(self) -> Tensor | None:
+        if self._grads is None and self._grads_from is not None:
+            loss, node = self._grads_from
+            self._grads = Tensor._of(Gradients(loss, [node], []).nodes()[0], self.device)
+        return self._grads
+
+    @grads.setter
+    def grads(self, new: Tensor | None) -> None:
+        self._grads, self._grads_from = new, None
+
+    def __getstate__(self) -> dict:
+        left_out = {"_node": None, "used": (), "_grads": None, "_grads_from": None}
+        return self.__dict__ | left_out
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+
+
+class UnaryOP(OP):
+    def __init__(self, tensor1: Tensor) -> None:
+        super().__init__(tensor1)
+
+
+class BinaryOP(OP):
+    """Works on elements in the same place, after broadcasting."""
+
+    def __init__(self, tensor1: Tensor, tensor2: Tensor) -> None:
+        super().__init__(tensor1, tensor2)
+
+    def build(self, a: Node, b: Node) -> Node:
+        shape = _common_shape(a.shape, b.shape)
+        if shape is None:
+            raise ShapeError(
+                f"{type(self).__name__}: Tensor lengths must match or broadcast, "
+                f"got shapes {a.shape} and {b.shape}"
+            )
+        return self.combine(_broadcast(a, shape), _broadcast(b, shape))
+
+    def combine(self, a: Node, b: Node) -> Node:
+        raise NotImplementedError
+
+
+class Add(BinaryOP):
+    def combine(self, a, b):
+        return apply("Add", a, b)
+
+
+class Sub(BinaryOP):
+    def combine(self, a, b):
+        return apply("Add", a, _scale(b, -1.0))
+
+
+class ElementMul(BinaryOP):
+    def combine(self, a, b):
+        return apply("Mul", a, b)
+
+
+class Div(BinaryOP):
+    def combine(self, a, b):
+        return apply("Mul", a, apply("Recip", b))
+
+
+class Pow(BinaryOP):
+    def combine(self, x, y):
+        if y.op == "Const" and abs(y.arg) in (0, 0.5, 1, 2, 3, 4):
+            return self.simple(x, y.arg)
+        if x.op == "Const" and x.arg > 0:
+            return apply("Exp", _scale(y, math.log(x.arg)))
+        return self.general(x, y)
+
+    @staticmethod
+    def simple(x, power):
+        if power == 0:
+            return const(1.0, x.shape)
+        if power == -0.5:
+            return apply("Recip", apply("Sqrt", x))
+        if power < 0:  # Recip goes first: after it, the slope at 0 would be inf * 0.
+            return Pow.simple(apply("Recip", x), -power)
+        if power == 0.5:
+            return apply("Sqrt", x)
+        out = x
+        for _ in range(int(power) - 1):
+            out = apply("Mul", out, x)
+        return out
+
+    @staticmethod
+    def general(x, y):
+        """exp(y * log|x|), with the sign and the cases around 0 put right.
+
+        Each piece is computed everywhere and `Where` picks one. A piece must not divide by 0 where it is
+        not picked, because its infinite slope times 0 is nan. So it gets a harmless 1 there instead.
+        """
+        shape = x.shape
+        zero, one = const(0.0, shape), const(1.0, shape)
+
+        def where(condition, a, b):
+            return apply("Where", condition, a, b)
+
+        nonzero = apply("Ne", x, zero)
+        size_ = apply("Exp", apply("Mul", y, apply("Log", _abs(where(nonzero, x, one)))))
+        half = _scale(y, 0.5)
+        odd = apply("Ne", apply("Trunc", half), half)
+        fraction = apply("Ne", apply("Trunc", y), y)
+        # A factor, so that the slope is nan where the value is, and only there.
+        below = where(fraction, const(math.nan, shape), where(odd, const(-1.0, shape), one))
+        away_from_zero = apply("Mul", size_, where(_negative(x), below, one))
+
+        # At x = 0 these have the right value and the right slope.
+        y_negative, y_below_one = _negative(y), apply("Lt", y, one)
+        y_rooted = apply("And", _positive(y), y_below_one)
+        root = apply("Sqrt", where(nonzero, one, where(y_rooted, x, one)))
+        inverse = apply("Recip", where(nonzero, one, where(y_negative, x, one)))
+        above_one = where(apply("Lt", one, y), zero, x)
+        at_zero = where(y_negative, inverse, where(y_below_one, root, above_one))
+
+        out = where(nonzero, away_from_zero, at_zero)
+        return where(apply("Ne", y, zero), out, one)
+
+
+class GenericLog(OP):
+    def __init__(self, base: Tensor, x: Tensor) -> None:
+        super().__init__(base, x)
+
+    def build(self, base, x):
+        log = apply("Log", x)
+        if base.op == "Const" and base.arg > 0:
+            return log if base.arg == math.e else _scale(log, 1 / math.log(base.arg))
+        shape = _common_shape(base.shape, x.shape)
+        if shape is None:
+            raise ShapeError(f"GenericLog: shapes {base.shape} and {x.shape} do not broadcast")
+        inverse = apply("Recip", apply("Log", base))
+        return apply("Mul", _broadcast(log, shape), _broadcast(inverse, shape))
+
+
+class Exp(UnaryOP):
+    def build(self, x):
+        return apply("Exp", x)
+
+
+class Abs(UnaryOP):
+    def build(self, x):
+        return _abs(x)
+
+
+class Sin(UnaryOP):
+    def build(self, x):
+        return apply("Sin", x)
+
+
+class Cos(UnaryOP):
+    def build(self, x):
+        return apply("Sin", _shift(x, math.pi / 2))
+
+
+class Tanh(UnaryOP):
+    def build(self, x):
+        # exp(-2|x|) is at most 1, so nothing here can overflow.
+        e = apply("Exp", _scale(_abs(x), -2.0))
+        large = apply("Mul", _shift(_scale(e, -1.0), 1.0), apply("Recip", _shift(e, 1.0)))
+        large = apply("Where", _negative(x), _scale(large, -1.0), large)
+        # Near 0 that loses digits, because 1 - e is tiny. The start of the series is better there:
+        # x - x^3/3 + 2x^5/15 - 17x^7/315
+        xx = apply("Mul", x, x)
+        series = const(-17 / 315, x.shape)
+        for term in (2 / 15, -1 / 3, 1.0):
+            series = _shift(apply("Mul", series, xx), term)
+        near = apply("Lt", _abs(x), const(0.2, x.shape))
+        return apply("Where", near, apply("Mul", series, x), large)
+
+
+class Sigmoid(UnaryOP):
+    def build(self, x):
+        # 1 / (1 + e) above 0 and e / (1 + e) below, where e = exp(-|x|) cannot overflow.
+        e = apply("Exp", _scale(_magnitude(x), -1.0))
+        share = apply("Recip", _shift(e, 1.0))
+        return apply("Where", _negative(x), apply("Mul", e, share), share)
+
+
+class Softplus(UnaryOP):
+    def build(self, x):
+        e = apply("Exp", _scale(_abs(x), -1.0))
+        return apply("Add", apply("Max", x, const(0.0, x.shape)), apply("Log", _shift(e, 1.0)))
+
+
+def _magnitude(x: Node) -> Node:
+    """|x| with slope 1 at 0, for ops that treat 0 as positive."""
+    return apply("Where", _negative(x), _scale(x, -1.0), x)
+
+
+class LeakyReLU(OP):
+    def __init__(self, tensor1: Tensor, leaky_grad: float | Tensor | list = 0.01) -> None:
+        self.leaky_grad = tensor1._operand(leaky_grad)
+        if self.leaky_grad.capacity != 1:
+            raise ShapeError(f"LeakyReLU: needs one slope, got shape {self.leaky_grad.shape}")
+        super().__init__(tensor1, self.leaky_grad)
+
+    def build(self, x, slope):
+        if slope.op == "Const" and slope.arg == 0:
+            # Not x * 0, which is nan for -inf. But nan itself must stay nan.
+            below = apply("Where", apply("Ne", x, x), x, const(0.0, x.shape))
+        else:
+            slope = slope if slope.shape == () else apply("Reshape", slope, arg=())
+            below = apply("Mul", x, _broadcast(slope, x.shape))
+        return apply("Where", _positive(x), x, below)
+
+
+class MatMul(OP):
+    def __init__(self, tensor1: Tensor, tensor2: Tensor) -> None:
+        super().__init__(tensor1, tensor2)
+
+    def build(self, a, b):
+        fits = len(a.shape) >= 2 and len(b.shape) >= 2 and a.shape[-1] == b.shape[-2]
+        batch = _common_shape(a.shape[:-2], b.shape[:-2]) if fits else None
+        if batch is None:
+            raise ShapeError(f"MatMul: shapes {a.shape} and {b.shape} do not fit")
+        (rows, inner), columns = a.shape[-2:], b.shape[-1]
+        # Multiply every row with every column, then add up.
+        cube = (*batch, rows, columns, inner)
+        order = (*range(len(b.shape) - 2), len(b.shape) - 1, len(b.shape) - 2)
+        b = apply("Permute", b, arg=order)
+        a = apply("Reshape", a, arg=(*a.shape[:-2], rows, 1, inner))
+        b = apply("Reshape", b, arg=(*b.shape[:-2], 1, columns, inner))
+        products = apply("Mul", _broadcast(a, cube), _broadcast(b, cube))
+        total = apply("ReduceSum", products, arg=(len(cube) - 1,))
+        return apply("Reshape", total, arg=cube[:-1])
+
+
+class ReduceOP(OP):
+    """Combines the values along one axis, which disappears."""
+
+    def __init__(self, tensor1: Tensor, axis: int) -> None:
+        self.axis = _axis(type(self).__name__, axis, tensor1.shape)
+        super().__init__(tensor1)
+
+    def drop(self, x: Node) -> Node:
+        return apply("Reshape", x, arg=x.shape[: self.axis] + x.shape[self.axis + 1 :])
+
+    def largest(self, x: Node) -> Node:
+        if x.shape[self.axis] == 0:
+            raise ShapeError(f"{type(self).__name__}: axis {self.axis} of shape {x.shape} is empty")
+        return self.drop(apply("ReduceMax", x, arg=(self.axis,)))
+
+
+class Sum(ReduceOP):
+    def build(self, x):
+        return self.drop(apply("ReduceSum", x, arg=(self.axis,)))
+
+
+class Max(ReduceOP):
+    def build(self, x):
+        return self.largest(x)
+
+
+class Min(ReduceOP):
+    def build(self, x):
+        return _scale(self.largest(_scale(x, -1.0)), -1.0)
 
 
 class ShapeOP(OP):
-    def __init__(self, tensor1, new_shape) -> None:
-        super().__init__([tensor1], True if tensor1.requires_grad else False, False)
-        self.parents = [tensor1]
-        self.shape = new_shape
-        self.tensor1 = tensor1
-        # Shape/view ops must never be fused into arithmetic kernels.
-        # They do not have a kernel snippet and are handled as cheap views.
-        self.fusable_op = False
-        # Don't copy values/flat here - let properties handle it dynamically
-        self.capacity = self.tensor1.capacity
+    def __init__(self, tensor1: Tensor, new_shape) -> None:
+        self.new_shape = _fill_in(tensor1.shape, new_shape)
+        super().__init__(tensor1)
 
-    @property
-    def values(self):
-        # Dynamically reference parent to support lazy loading
-        return self.tensor1.values
-
-    @values.setter
-    def values(self, new_value):
-        # ShapeOP doesn't own data, just redirect to parent
-        self.tensor1.values = new_value
-
-    @property
-    def flat(self):
-        # Dynamically reference parent to support lazy loading
-        return self.tensor1.flat
-
-    @flat.setter
-    def flat(self, value):
-        # ShapeOP doesn't own data, just redirect to parent
-        self.tensor1.flat = value
-
-    def get_grad(self) -> None:
-        if self.requires_grad and self.tensor1.requires_grad:
-            self.tensor1.add_grad(self.grads.reshape(self.tensor1.shape))
-
-
-class StopGrad(OP):
-    def __init__(self, tensor1) -> None:
-        # Blocks gradient propagation; forwards values from parent.
-        super().__init__([tensor1], False, False)
-        self.parents = [tensor1]
-        self.tensor1 = tensor1
-        self.shape = tensor1.shape
-        self.fusable_op = False
-        self.capacity = tensor1.capacity
-
-    @property
-    def values(self):
-        return self.tensor1.values
-
-    @values.setter
-    def values(self, new_value):
-        self.tensor1.values = new_value
-
-    @property
-    def flat(self):
-        return self.tensor1.flat
-
-    @flat.setter
-    def flat(self, value):
-        self.tensor1.flat = value
-
-    def get_grad(self) -> None:
-        # Intentionally no-op: stop gradient.
-        return
+    def build(self, x):
+        return apply("Reshape", x, arg=self.new_shape)
 
 
 class ExpandOP(OP):
     def __init__(self, tensor1: Tensor, new_shape) -> None:
-        super().__init__([tensor1], True if tensor1.requires_grad else False, False)
-        from functools import reduce
-        from operator import mul
-
-        self.parents = [tensor1]
-        self.tensor1 = tensor1
-        self.src_shape = tensor1.shape
-        self.shape = tuple(new_shape)
-        # expand capacity
-        self.capacity = reduce(mul, self.shape, 1)
-        # Expand is executed as a dedicated custom OpenCL kernel; keep it out of fusion.
-        self.fusable_op = False
-
-    def get_grad(self) -> None:
-        if not (self.requires_grad and self.tensor1.requires_grad):
-            return
-
-        src_shape = self.tensor1.shape
-        tgt_shape = self.shape
-        if src_shape is None or tgt_shape is None:
-            raise ValueError("Expand backward requires known shapes")
-        if len(src_shape) != len(tgt_shape):
-            raise ValueError(
-                f"Expand backward rank mismatch: {src_shape} vs {tgt_shape}"
-            )
-
-        reduced = self.grads
-        # Reduce broadcasted axes (where src dim == 1 and tgt dim > 1)
-        for axis in range(len(tgt_shape) - 1, -1, -1):
-            if src_shape[axis] == 1 and tgt_shape[axis] > 1:
-                reduced = reduced.sum(axis=axis)
-                # Sum drops the axis; re-insert as size-1 to match src rank.
-                new_shape = list(reduced.shape)
-                new_shape.insert(axis, 1)
-                reduced = reduced.reshape(tuple(new_shape))
-
-        self.tensor1.add_grad(reduced)
-
-
-class ReduceOP(OP):
-    def __init__(self, tensor1, axis) -> None:
-        self.tensor1 = tensor1
-
-        shape = tensor1.shape
-        if axis < 0:
-            axis += len(shape)
-        assert 0 <= axis < len(shape), f"Axis {axis} out of bounds for shape {shape}"
-
-        # Store the normalised (non-negative) axis. Backward relies on this for
-        # correct gradient reshaping/expansion.
-        self.axis = axis
-
-        self.axis_len = shape[axis]
-        self.pre_axis = reduce(mul, shape[:axis], 1)
-        self.post_axis = reduce(mul, shape[axis + 1 :], 1)
-
-        new_shape = list(shape)
-        new_shape.pop(axis)
-
-        super().__init__([tensor1], True if tensor1.requires_grad else False, False)
-        self.parents = [tensor1]
-
-        # Reduce ops are not elementwise and cannot be fused by the current Fusor.
-        self.fusable_op = False
-
-        self.shape = tuple(new_shape)
-        self.capacity = reduce(mul, self.shape, 1)
-        self.grads = None
-
-        # Scalar operands for the backend reduce kernels
-        self.scalar_operands = [
-            Tensor([float(self.pre_axis)], requires_grad=False, device=self.device),
-            Tensor([float(self.axis_len)], requires_grad=False, device=self.device),
-            Tensor([float(self.post_axis)], requires_grad=False, device=self.device),
-        ]
-
-    def _expanded_output_grads_to_input(self):
-        grad_shape = list(self.shape)
-        grad_shape.insert(self.axis, 1)
-        reshaped_grads = self.grads.reshape(tuple(grad_shape))
-        return reshaped_grads.expand(self.tensor1.shape)
-
-
-class Sum(ReduceOP):
-    def __init__(self, tensor1, axis) -> None:
-        super().__init__(tensor1, axis)
-
-    def get_grad(self) -> None:
-        # Gradient of sum is broadcasting the grad to the input shape
-        if self.requires_grad and self.tensor1.requires_grad:
-            expanded_grads = self._expanded_output_grads_to_input()
-            self.tensor1.add_grad(expanded_grads)
-
-
-class Max(ReduceOP):
-    def __init__(self, tensor1, axis) -> None:
-        super().__init__(tensor1, axis)
-
-    def get_grad(self) -> None:
-        if not (self.requires_grad and self.tensor1.requires_grad):
-            return
-
-        if self.tensor1.flat is None or self.values is None:
-            raise ValueError("Max backward requires forward values")
-
-        expanded_grads = self._expanded_output_grads_to_input()
-
-        # Build a mask where input equals the reduced max value.
-        import numpy as np
-
-        x = np.array(self.tensor1.flat).reshape(self.tensor1.shape)
-        m = np.array(self.values).reshape(self.shape)
-
-        # Expand m to match x's rank for comparison
-        m_expanded = np.expand_dims(m, self.axis)
-        mask_arr = (x == m_expanded).astype(np.float32)
-
-        mask = Tensor(
-            mask_arr.flatten().tolist(), requires_grad=False, device=self.device
-        ).reshape(self.tensor1.shape)
-        self.tensor1.add_grad(expanded_grads * mask)
-
-
-class Min(ReduceOP):
-    def __init__(self, tensor1, axis) -> None:
-        super().__init__(tensor1, axis)
-
-    def get_grad(self) -> None:
-        if not (self.requires_grad and self.tensor1.requires_grad):
-            return
-
-        if self.tensor1.flat is None or self.values is None:
-            raise ValueError("Min backward requires forward values")
-
-        expanded_grads = self._expanded_output_grads_to_input()
-
-        import numpy as np
-
-        x = np.array(self.tensor1.flat).reshape(self.tensor1.shape)
-        m = np.array(self.values).reshape(self.shape)
-
-        m_expanded = np.expand_dims(m, self.axis)
-        mask_arr = (x == m_expanded).astype(np.float32)
-
-        mask = Tensor(
-            mask_arr.flatten().tolist(), requires_grad=False, device=self.device
-        ).reshape(self.tensor1.shape)
-        self.tensor1.add_grad(expanded_grads * mask)
-
-
-class BinaryOP(OP):
-    def __init__(self, tensor1, tensor2) -> None:
-        super().__init__(
-            [tensor1, tensor2],
-            False if not tensor1.requires_grad and not tensor2.requires_grad else True,
-            False,
-        )
-        self.num_parents = 2
-        self.tensor1 = tensor1
-        self.tensor2 = tensor2
-
-        self.parents = [self.tensor1, self.tensor2]
-
-        original_shape1 = self.tensor1.shape
-        original_shape2 = self.tensor2.shape
-        t1_len = len(self.tensor1)
-        t2_len = len(self.tensor2)
-        self.broadcast = (t1_len != t2_len) and xor(t1_len == 1, t2_len == 1)
-        assert (t1_len == t2_len) or (self.broadcast), (
-            f"Tensor lengths must match! Got {t1_len} and {t2_len}"
-        )
-
-        # The current Fusor does not support scalar-broadcast indexing for external
-        # inputs (len-1 tensors). Fusing such ops would generate `v_in[gid]` reads
-        # and can go out-of-bounds, producing NaNs. Keep scalar-broadcast binary ops
-        # as standalone predefined kernels (runtime passes lens as scalar args).
-        if self.broadcast:
-            self.fusable_op = False
-
-        if original_shape1 != original_shape2:
-            self.shape = self.tensor1.shape
-        else:
-            self.shape = original_shape1
-
-        if self.broadcast:
-            # Don't broadcast scalar tensors in place - this was causing issues where
-            # scalar constants like Tensor(math.e) were being modified.
-            # The backend will handle broadcasting during execution.
-            shape_copy = max(self.tensor1, self.tensor2, key=lambda x: len(x))
-            self.shape = shape_copy.shape
-
-        self.grads = None
-
-
-class Add(BinaryOP):
-    def __init__(self, tensor1, tensor2) -> None:
-        super().__init__(tensor1, tensor2)
-
-    def get_grad(self) -> None:
-        if self.tensor1.requires_grad:
-            self.tensor1.add_grad(self.grads.reshape(self.tensor1.shape))
-        if self.tensor2.requires_grad:
-            self.tensor2.add_grad(self.grads)
-
-
-class Sub(BinaryOP):
-    def __init__(self, tensor1, tensor2) -> None:
-        super().__init__(tensor1, tensor2)
-
-    def get_grad(self) -> None:
-        if self.tensor1.requires_grad:
-            self.tensor1.add_grad(self.grads.reshape(self.tensor1.shape))
-        if self.tensor2.requires_grad:
-            self.tensor2.add_grad(self.grads * -1)
-
-
-class ElementMul(BinaryOP):
-    def __init__(self, tensor1, tensor2) -> None:
-        super().__init__(tensor1, tensor2)
-
-    def get_grad(self) -> None:
-        if self.tensor1.requires_grad:
-            self.tensor1.add_grad(self.grads * self.tensor2)
-        if self.tensor2.requires_grad:
-            self.tensor2.add_grad(self.grads * self.tensor1)
-
-
-class Div(BinaryOP):
-    def __init__(self, tensor1, tensor2) -> None:
-        super().__init__(tensor1, tensor2)
-
-    def get_grad(self) -> None:
-        if self.tensor1.requires_grad:
-            self.tensor1.add_grad(self.grads * 1 / self.tensor2)
-        if self.tensor2.requires_grad:
-            self.tensor2.add_grad(self.grads * -self.tensor1 / (self.tensor2**2))
-
-
-class Pow(BinaryOP):
-    def __init__(self, tensor1, tensor2) -> None:
-        super().__init__(tensor1, tensor2)
-        # Pow requires special kernel handling (e.g. scalar base broadcasting via
-        # base_len) which the generic Fusor does not model.
-        self.fusable_op = False
-
-    def get_grad(self):
-        if self.tensor1.requires_grad:
-            self.tensor1.add_grad(
-                self.grads * self.tensor2 * (self.tensor1 ** (self.tensor2 - 1))
-            )
-        if self.tensor2.requires_grad:
-            self.tensor2.add_grad(
-                self.grads * ((self.tensor1**self.tensor2) * self.tensor1.log())
-            )
-
-
-class GenericLog(BinaryOP):
-    def __init__(self, tensor1, tensor2) -> None:
-        # tensor1 is base (scalar or single-element tensor), tensor2 is input
-        # Check before calling super().__init__ because BinaryOP will broadcast tensors
-        assert len(tensor1) == 1, (
-            f"Log base must be a scalar (single-element tensor), got length {len(tensor1)}"
-        )
-        super().__init__(tensor1, tensor2)
-        self.base_value = self.tensor1
-        self.scalar_operands = [self.base_value]
-        # VecLog takes a scalar base argument; keep it out of fusion.
-        self.fusable_op = False
-
-    def get_grad(self):
-        if self.tensor1.requires_grad:
-            self.tensor1.add_grad(
-                self.grads
-                * (-(self.tensor2.log() / (self.tensor1 * ((self.tensor1.log()) ** 2))))
-            )
-        if self.tensor2.requires_grad:
-            self.tensor2.add_grad(
-                self.grads * (1 / (self.tensor2 * self.tensor1.log()))
-            )
-
-
-class UnaryOP(OP):
-    def __init__(self, tensor1) -> None:
-        super().__init__([tensor1], True if tensor1.requires_grad else False, False)
-        self.num_parents = 1
-        self.tensor1 = tensor1
-        self.shape = self.tensor1.shape
-        self.parents = [self.tensor1]
-
-        self.grads = None
-
-
-class Abs(UnaryOP):
-    def __init__(self, tensor1) -> None:
+        self.new_shape = tuple(int(d) for d in new_shape)
         super().__init__(tensor1)
 
-    def get_grad(self) -> None:
-        if self.tensor1.value > 0:
-            self.tensor1.add_grad(self.grads.reshape(self.tensor1.shape))
-        elif self.tensor1.value < 0:
-            self.tensor1.add_grad(-self.grads)
-
-
-class Cos(UnaryOP):
-    def __init__(
-        self,
-        tensor1,
-    ) -> None:
-        super().__init__(tensor1)
-
-    def get_grad(self) -> None:
-        self.tensor1.add_grad(self.grads * -self.tensor1.sin())
+    def build(self, x):
+        return apply("Expand", x, arg=self.new_shape)
 
 
 class PermuteOP(OP):
-    def __init__(self, tensor1, dims) -> None:
-        super().__init__([tensor1], tensor1.requires_grad, False)
-        self.parents = [tensor1]
-        self.tensor1 = tensor1
-        self.dims = dims
-        self.shape = tuple([tensor1.shape[d] for d in dims])
-        self.fusable_op = False
-
-    def get_grad(self) -> None:
-        if self.requires_grad:
-            # Inverse permutation
-            inv_dims = [0] * len(self.dims)
-            for i, d in enumerate(self.dims):
-                inv_dims[d] = i
-            self.tensor1.add_grad(self.grads.permute(tuple(inv_dims)))
-
-
-class Sin(UnaryOP):
-    def __init__(
-        self,
-        tensor1,
-    ) -> None:
+    def __init__(self, tensor1: Tensor, dims) -> None:
+        self.dims = tuple(_axis("Permute", d, tensor1.shape) for d in dims)
         super().__init__(tensor1)
 
-    def get_grad(self) -> None:
-        self.tensor1.add_grad(self.grads * self.tensor1.cos())
+    def build(self, x):
+        return apply("Permute", x, arg=self.dims)
 
 
-class Tanh(UnaryOP):
-    def __init__(
-        self,
-        tensor1,
-    ) -> None:
-        super().__init__(tensor1)
+class StopGrad(OP):
+    """The same value, which gradients do not pass through."""
 
-    def get_grad(self) -> None:
-        self.tensor1.add_grad(self.grads * (1 - (self**2)))
+    def build(self, x):
+        return apply("Detach", x)
 
-
-class LeakyReLU(OP):
-    def __init__(self, tensor1, leaky_grad: float | Tensor | list = 0.01) -> None:
-        alpha = (
-            leaky_grad
-            if isinstance(leaky_grad, Tensor)
-            else Tensor(leaky_grad, requires_grad=False, device=tensor1.device)
-        )
-        alpha.requires_grad = False
-
-        super().__init__(
-            [tensor1, alpha], True if tensor1.requires_grad else False, False
-        )
-        self.num_parents = 2
-        self.tensor1 = tensor1
-        self.tensor2 = alpha
-        self.parents = [self.tensor1, self.tensor2]
-        self.shape = self.tensor1.shape
-        self.grads = None
-
-        assert len(self.tensor2) == 1, (
-            "Leaky gradient must be a scalar (single-element tensor)"
-        )
-        self.leaky_grad = self.tensor2
-        self.scalar_operands = [self.leaky_grad]
-
-    def get_grad(self) -> None:
-        if not (self.requires_grad and self.tensor1.requires_grad):
-            return
-
-        flat_vals = self.tensor1.flat
-        # Some execution paths may leave `_flat` empty while the op still has
-        # pending results; force materialisation if we expect data.
-        if (flat_vals is None or flat_vals == []) and self.tensor1.capacity:
-            _ = self.tensor1.values
-            flat_vals = self.tensor1.flat
-
-        alpha = (
-            self.leaky_grad.flat[0]
-            if self.leaky_grad.flat is not None
-            else float(self.leaky_grad.values[0])
-        )
-
-        # If the pre-activation input was fused into an epilogue (e.g. MatMul+Bias+LeakyReLU),
-        # `self.tensor1` may have no standalone buffer to materialise.
-        # For alpha > 0, the sign of the LeakyReLU output matches the sign of the input,
-        # so we can compute the gradient mask from the output instead.
-        if flat_vals is None or flat_vals == []:
-            if alpha <= 0.0:
-                raise ValueError(
-                    "LeakyReLU backward requires forward input values when alpha <= 0"
-                )
-            out_flat = self.flat
-            if (out_flat is None or out_flat == []) and self.capacity:
-                _ = self.values
-                out_flat = self.flat
-            if out_flat is None or out_flat == []:
-                raise ValueError("LeakyReLU backward requires forward values")
-            flat_vals = out_flat
-
-        # d/dx leaky_relu(x) = 1 if x>0 else alpha
-        scale = [1.0 if v > 0.0 else alpha for v in flat_vals]
-        scale_t = Tensor(scale, requires_grad=False, device=self.device).reshape(
-            self.tensor1.shape
-        )
-        self.tensor1.add_grad(self.grads * scale_t)
-
-
-class MatMul(OP):
-    def __init__(self, tensor1, tensor2) -> None:
-        requires_grad = tensor1.requires_grad or tensor2.requires_grad
-        super().__init__([tensor1, tensor2], requires_grad, False)
-        self.fusable_op = False
-        self.parents = [tensor1, tensor2]
-        self.tensor1 = tensor1
-        self.tensor2 = tensor2
-
-        shape_a = tensor1.shape
-        shape_b = tensor2.shape
-
-        M = shape_a[-2]
-        N = shape_b[-1]
-
-        # Output shape: batch dims + [M, N]
-        self.shape = tuple(list(shape_a[:-2]) + [M, N])
-
-    def get_grad(self) -> None:
-        if not self.requires_grad:
-            return
-
-        # C = A @ B
-        # dA = dC @ B.T
-        # dB = A.T @ dC
-
-        if self.tensor1.requires_grad:
-            # Permute B: (..., K, N) -> (..., N, K)
-            perm_b = list(range(len(self.tensor2.shape)))
-            perm_b[-1], perm_b[-2] = perm_b[-2], perm_b[-1]
-            b_T = self.tensor2.permute(perm_b)
-
-            grad_a = self.grads @ b_T
-            self.tensor1.add_grad(grad_a)
-
-        if self.tensor2.requires_grad:
-            # Permute A: (..., M, K) -> (..., K, M)
-            perm_a = list(range(len(self.tensor1.shape)))
-            perm_a[-1], perm_a[-2] = perm_a[-2], perm_a[-1]
-            a_T = self.tensor1.permute(perm_a)
-
-            grad_b = a_T @ self.grads
-            self.tensor2.add_grad(grad_b)
+    def rebuild(self) -> None:
+        super().rebuild()
+        self.requires_grad = False
 
 
 def relu(x) -> LeakyReLU:
@@ -1769,197 +802,129 @@ def relu(x) -> LeakyReLU:
 
 
 def leaky_relu(x, leaky_grad=0.01) -> LeakyReLU:
-    return LeakyReLU(x, leaky_grad=leaky_grad)
+    return LeakyReLU(x, leaky_grad)
 
 
-def _check_shape(target_shape, new_shape):
-    new_shape = (new_shape,) if isinstance(new_shape, int) else new_shape
-    assert (count := new_shape.count(-1)) <= 1, (
-        f"cannot reshape tensor to shape {new_shape}"
-    )
-    flat_size = reduce(mul, target_shape)
-    assert flat_size % abs(flat_size) == 0, f"invalid shape {new_shape}"
-    return count
+# Gradients
+
+
+def _backward(outputs: list[Tensor], accumulate: bool) -> bool:
+    """Gives every tensor behind the outputs the gradient of their sum. Says whether there was any."""
+    order = lazy._in_order(outputs, lambda t: t.parents if t.is_op else ())
+    needs = set()
+    for t in order:
+        if t.requires_grad and (not t.is_op or any(p in needs for p in t.parents)):
+            needs.add(t)
+    outputs = [t for t in outputs if t in needs]
+    if not outputs:
+        return False
+
+    # The node each tensor had when the outputs were computed from it. It may have a newer one by now.
+    nodes = {t: t.node for t in outputs}
+    for t in reversed(order):
+        if not t.is_op or t not in needs:
+            continue
+        for parent, node in zip(t.parents, t.used):
+            if parent in needs and nodes.setdefault(parent, node) is not node:
+                raise RuntimeError(
+                    f"backward: a {type(parent).__name__} of shape {parent.shape} changed between two "
+                    "uses, so it has no single gradient; call forward() first"
+                )
+
+    totals = []
+    for t in outputs:
+        node = nodes[t]
+        if size(node.shape) != 1:
+            node = apply("ReduceSum", node, arg=tuple(range(len(node.shape))))
+        totals.append(node if node.shape == () else apply("Reshape", node, arg=()))
+    loss = totals[0]
+    for node in totals[1:]:
+        loss = apply("Add", loss, node)
+
+    leaves = [t for t in nodes if not t.is_op]
+    shared = Gradients(loss, [nodes[t] for t in leaves], [nodes[t] for t in outputs])
+    for t, node in zip(leaves, shared.nodes()):
+        grad = Tensor._of(node, t.device)
+        if accumulate:
+            t.add_grad(grad)
+        else:
+            t.grads = grad
+    for t in nodes:
+        if not t.is_op:
+            continue
+        before = t.grads if accumulate else None
+        t.grads = None
+        t._grads_from = (loss, nodes[t])
+        if before is not None:
+            now, t.grads = t.grads, before
+            t.add_grad(now)
+    return True
 
 
 class TensorContext:
-    """
-    `tensorops.TensorContext` manages the operational context for `Tensor`s during computation.
-    """
+    """Remembers the operators used inside it, so that they can run again with new inputs."""
 
-    current_context = None
+    current_context: TensorContext | None = None
 
     def __init__(self, device=None) -> None:
-        from .device import TensorOpsDevice
-
-        self.ops = []
-        self.operands = []
-        import platform
-
-        self.device = device or (
-            TensorOpsDevice.APPLE
-            if platform.system() == "Darwin"
-            else TensorOpsDevice.OPENCL
-        )  # Default to OpenCL
-
-        self.kernel_lookup = {}  # maps op object to index of the kernel it belongs to
-        self.kernel_dependencies = {}
-        self.kernel_inputs = {}
-
-        self.kernels_objs = []
-        self.kernels = []
-        self.kernel_number = 0
-        self.locked_kernels = []
-        self.all_custom_instructions = []
-        self.completed_kernels = []
-
-        # Track the portion of the graph that has already been finalised/executed.
-        # This enables calling forward() multiple times on the same context without
-        # re-emitting kernels with duplicate IDs.
-        self._forward_op_cursor = 0
-        self._forward_kernel_cursor = 0
-
-        # Lazy result distribution cache: map KernelResult identity -> Python lists.
-        # This avoids repeated expensive Rust->Python conversions for fused kernels.
-        self._kernel_val_cache = {}
-
-        # Cache constant seed grad tensors (e.g. ones_like(output)).
-        # Keyed by (seed, shape_tuple).
-        self._seed_grad_cache = {}
-
-        # Kernel output index lookup built during finalise().
-        self._kernel_output_index = []
-
-        # Used by execute_ops() to limit LogicalInputSource wiring.
-        self._exec_lim_kernels = 0
-
-        # Optional fusion disable flag (used for stability on some backends).
-        self._disable_fusion = False
-
-        # Used by __enter__/__exit__
-        self.prev_context = None
+        self.device = usable(device)
+        self.reset()
+        self._outer: list[TensorContext | None] = []
 
     def reset(self, *, keep_weights: bool = False) -> None:
-        """Clear the accumulated forward graph and execution state.
+        """Forgets every operator."""
+        kept = self.weights_enabled() if keep_weights else []
+        self.ops: list[OP] = []
+        self.operands: list[Tensor] = kept
 
-        This is useful when reusing a single TensorContext in a loop where new
-        tensors/ops are created each iteration. Without resetting, `self.ops`
-        grows unbounded and CPU RAM usage will climb.
-
-        If `keep_weights=True`, ops with `weight=True` are preserved.
-        """
-
-        if keep_weights:
-            self.ops = [op for op in self.ops if getattr(op, "weight", False)]
-        else:
-            self.ops = []
-        self.operands = []
-
-        # Reset caches (safe default; forward/backward tight loops typically use
-        # reset_execution_state(), not reset()).
-        self._kernel_val_cache = {}
-        self._seed_grad_cache = {}
-
-        self.kernel_lookup = {}
-        self.kernel_dependencies = {}
-        self.kernel_inputs = {}
-
-        self.kernels_objs = []
-        self.kernels = []
-        self.kernel_number = 0
-        self.locked_kernels = []
-        self.all_custom_instructions = []
-        self.completed_kernels = []
-
-        self._forward_op_cursor = 0
-        self._forward_kernel_cursor = 0
-        self._kernel_val_cache = {}
-        self._kernel_output_index = []
-        self._exec_lim_kernels = 0
-
-    def reset_execution_state(self) -> None:
-        """Clear only execution/kernel state while keeping `self.ops` intact.
-
-        This is used to re-run an already-built graph with updated input tensor
-        values, without appending new ops (so memory stays bounded).
-        """
-
-        self.kernel_lookup = {}
-        self.kernel_dependencies = {}
-        self.kernel_inputs = {}
-
-        self.kernels_objs = []
-        self.kernels = []
-        self.kernel_number = 0
-        self.locked_kernels = []
-        self.all_custom_instructions = []
-        self.completed_kernels = []
-
-        self._forward_op_cursor = 0
-        self._forward_kernel_cursor = 0
-        self._kernel_val_cache = {}
-        self._kernel_output_index = []
-        self._exec_lim_kernels = 0
-
-    def zero_grads(self) -> None:
-        """Clear stored gradients on all tensors/ops in this context.
-
-        This is the equivalent of a typical framework's `zero_grad()`.
-        It is important when calling `backward()` repeatedly in a loop;
-        otherwise `.grads` can retain references to ops created during a
-        previous backward pass (which have since been removed from `self.ops`).
-        """
-
-        seen: set[Tensor] = set()
-
-        # Clear grads on ops and any parent tensors they reference.
-        for op in self.ops:
-            if isinstance(op, Tensor) and op not in seen:
-                op.grads = None
-                seen.add(op)
-            if not isinstance(op, OP):
-                continue
-            for parent in getattr(op, "parents", []) or []:
-                if isinstance(parent, Tensor) and parent not in seen:
-                    parent.grads = None
-                    seen.add(parent)
-
-        # Also clear grads on tracked operands (covers leaf tensors like weights/inputs).
-        for t in self.operands:
-            if isinstance(t, Tensor) and t not in seen:
-                t.grads = None
-                seen.add(t)
-
-    def __enter__(self):
-        self.prev_context = TensorContext.current_context
+    def __enter__(self) -> TensorContext:
+        self._outer.append(TensorContext.current_context)
         TensorContext.current_context = self
         return self
 
-    def __exit__(self, exc_type, exc_value, traceback) -> None:
-        TensorContext.current_context = self.prev_context
+    def __exit__(self, *_) -> None:
+        TensorContext.current_context = self._outer.pop()
 
-    def add_op(self, op) -> None:
-        """
-        Creates a node to be added to the computational graph stored in `tensorops.TensorContext.context`
-        Args:
-            op (tensorops.OP): The tensor operation to be added to the computational graph
-        """
+    def __getstate__(self) -> dict:
+        return self.__dict__ | {"_outer": []}
+
+    def add_op(self, op: OP) -> None:
         self.ops.append(op)
+        self.add_operands([p for p in op.parents if not p.is_op])
 
-    def weights_enabled(self):
-        return [op for op in self.ops if op.weight]
+    def add_operands(self, operands) -> None:
+        for t in operands if isinstance(operands, list) else [operands]:
+            if not any(t is known for known in self.operands):
+                self.operands.append(t)
 
-    def grads_enabled(self):
-        return [op for op in self.ops if op.grad_tensor]
-
-    def get_flatten(self):
+    def get_flatten(self) -> list[Tensor]:
         return self.operands
 
-    def add_operands(self, operand) -> None:
-        self.operands.extend(operand if isinstance(operand, list) else [operand])
+    def weights_enabled(self) -> list[Tensor]:
+        return [t for t in [*self.operands, *self.ops] if t.weight]
 
-    def __repr__(self) -> str:
-        return str(self.ops)
+    def grads_enabled(self) -> list[Tensor]:
+        return [t for t in [*self.operands, *self.ops] if t.requires_grad]
+
+    def zero_grads(self) -> None:
+        for t in [*self.operands, *self.ops]:
+            t.grads = None
+
+    def forward(self, recompute: bool = True) -> None:
+        """Takes the inputs as they are now. The work itself happens when a value is read."""
+        if recompute:
+            for op in self.ops:
+                op.rebuild()
+
+    def backward(self, *, accumulate: bool = False, device_optim=None) -> None:
+        """Finds the gradient of the sum of every result that nothing else here uses. With an optimiser,
+        also takes one step."""
+        if not accumulate:
+            self.zero_grads()
+        used = {p for op in self.ops for p in op.parents}
+        _backward([op for op in self.ops if op not in used], accumulate)
+        if device_optim is not None:
+            device_optim.step()
 
     def __len__(self) -> int:
         return len(self.ops)
@@ -1967,659 +932,5 @@ class TensorContext:
     def __iter__(self):
         return iter(self.ops)
 
-    def rewrite(self):
-        pass
-
-    def finalise(self, lim=0, lim_kernels=0):
-        from tensorops.backend import AnchoredKernel, Fusor, Kernel
-
-        from .device import TensorOpsDevice
-
-        def _unwrap_shapeop_parent(p):
-            # ShapeOP is metadata-only; treat it as transparent for dependency tracking.
-            while isinstance(p, ShapeOP) or type(p).__name__ == "StopGrad":
-                p = getattr(p, "tensor1", p)
-            return p
-
-        for op in self.ops[lim:]:
-            # ShapeOP/StopGrad are view/pass-through ops. They have no kernel and should not
-            # create a "locked" fusion boundary. Map to underlying producer kernel and skip.
-            if isinstance(op, ShapeOP) or type(op).__name__ == "StopGrad":
-                parent = getattr(op, "tensor1", None)
-                parent = _unwrap_shapeop_parent(parent)
-                if isinstance(parent, OP) and parent in self.kernel_lookup:
-                    self.kernel_lookup[op] = self.kernel_lookup[parent]
-                op.available_during_exec = True
-                continue
-
-            op_parents = []
-            for p in op.parents:
-                if not isinstance(p, OP):
-                    continue
-                unwrapped = _unwrap_shapeop_parent(p)
-                if isinstance(unwrapped, OP):
-                    op_parents.append(unwrapped)
-
-            parent_kernel_indices = set()
-            parents_found_in_kernels = True
-            for p in op_parents:
-                if p in self.kernel_lookup:
-                    parent_kernel_id = self.kernel_lookup[p]
-                    # When executing a subset of kernels (e.g., backward()),
-                    # parents produced by kernels outside this submission must be
-                    # treated as external (host-materialised) dependencies.
-                    if parent_kernel_id < lim_kernels:
-                        parents_found_in_kernels = False
-                        break
-                    parent_kernel_indices.add(parent_kernel_id)
-                else:
-                    print(
-                        f"  Warning: Parent {p} not found in kernel_lookup. Treating as external dependency."
-                    )
-                    parents_found_in_kernels = False
-                    break
-
-            # Check for MatMul epilogue fusion
-            # We can only fuse into the latest kernel to avoid dependency issues (cannot depend on future kernels)
-            is_matmul_epilogue = False
-            target_kernel_idx = None
-
-            if parent_kernel_indices:
-                max_kernel_idx = max(parent_kernel_indices)
-                if max_kernel_idx in self.locked_kernels:
-                    kops = self.kernels[max_kernel_idx]
-                    if type(kops[0]).__name__ == "MatMul":
-                        op_name = type(op).__name__
-                        if False and op_name in (
-                            "Add",
-                            "Sub",
-                            "ElementMul",
-                            "Div",
-                            "Sin",
-                            "Cos",
-                            "Tanh",
-                            "LeakyReLU",
-                            "Pow",
-                            "GenericLog",
-                        ):
-                            target_kernel_idx = max_kernel_idx
-                            is_matmul_epilogue = True
-
-            if is_matmul_epilogue:
-                self.kernels[target_kernel_idx].append(op)
-                self.kernel_lookup[op] = target_kernel_idx
-                op.available_during_exec = True
-                continue
-
-            # 1. new kernel: If no OP parents OR parents belong to >1 kernel OR a parent wasn't tracked OR operation explicitly disables fusion
-            if (
-                not op_parents
-                or not parents_found_in_kernels
-                or len(parent_kernel_indices) > 1
-                # Disable generic elementwise fusion on Apple/MLX runtime: MLXRuntime doesn't execute custom fused kernels.
-                # Force each op to be emitted as its own predefined kernel on APPLE.
-                or not op.fusable_op
-                or self._disable_fusion
-                or self.device == TensorOpsDevice.APPLE
-                or any(parent in self.completed_kernels for parent in op_parents)
-            ):
-                check = [
-                    (
-                        True
-                        if p in (self.completed_kernels)
-                        and (len(self.completed_kernels) != 0)
-                        else False
-                    )
-                    for p in op_parents
-                ]
-                self.kernel_dependencies[self.kernel_number] = (
-                    None
-                    if (op.parent_data_tensors) or (all(check) and len(check) != 0)
-                    else list(parent_kernel_indices)
-                )
-
-                self.kernel_inputs[self.kernel_number] = (
-                    [parent.values for parent in op.parents]
-                    if op.parent_data_tensors
-                    else None
-                )
-                self.kernels.append([op])
-                self.kernel_lookup[op] = self.kernel_number
-                op.available_during_exec = (
-                    True  # mark op's output as available after this new kernel runs
-                )
-                if not op.fusable_op:
-                    self.locked_kernels.append(self.kernel_number)
-                self.kernel_number += 1
-
-            # 2. fuse Kernel: If all OP parents belong to the *same* single kernel.
-            # Skip fusion on Apple/MLX to ensure MLXRuntime maps predefined kernels correctly.
-            elif (
-                len(parent_kernel_indices) == 1
-                and self.device != TensorOpsDevice.APPLE
-                and not self._disable_fusion
-            ):
-                target_kernel_idx = parent_kernel_indices.pop()
-                if target_kernel_idx not in self.locked_kernels:
-                    self.kernels[target_kernel_idx].append(op)
-                    self.kernel_lookup[op] = target_kernel_idx
-                    op.available_during_exec = True
-                else:
-                    self.kernels.append([op])
-                    self.kernel_lookup[op] = self.kernel_number
-                    op.available_during_exec = True
-                    self.kernel_number += 1
-
-            else:
-                self.kernels.append([op])
-                self.kernel_lookup[op] = self.kernel_number
-                op.available_during_exec = True
-                self.kernel_number += 1
-
-        # Build lookup maps from op -> output buffer index *as produced by the backend*.
-        #
-        # - Fused elementwise kernels (Fusor) emit one output buffer per op.
-        # - Most single-op kernels emit a single output buffer (index 0).
-        # - Anchored MatMul+epilogue kernels emit only the final op's output
-        #   (index 0). Intermediate ops in that kernel do not have standalone
-        #   outputs and must not be referenced via LogicalInputSource.
-        self._kernel_output_index = []
-        for kid, kops in enumerate(self.kernels):
-            anchored = AnchoredKernel.try_build_from_ops(kops, kid)
-            if anchored is not None:
-                self._kernel_output_index.append({kops[-1]: 0})
-            elif len(kops) > 1:
-                self._kernel_output_index.append(
-                    {op: idx for idx, op in enumerate(kops)}
-                )
-            else:
-                self._kernel_output_index.append({kops[0]: 0})
-
-        # build custom instructions for fused kernels
-        for i, k in zip(
-            range(lim_kernels, len(self.kernels)), self.kernels[lim_kernels:]
-        ):
-            custom_instruction = None
-            kernel_name = None
-
-            # Try anchored kernel pattern first (MatMul + epilogues)
-            anchored = AnchoredKernel.try_build_from_ops(k, i)
-            if anchored is not None:
-                # MatMul with epilogue fusion
-                kernel_result = anchored.convert_kernel(self)
-                self.kernels_objs.append(kernel_result)
-                continue
-
-            # Otherwise, try regular fusion
-            if len(k) > 1:
-                fusor = Fusor(k)
-                custom_instruction, kernel_name = fusor.build_kernel()
-                self.all_custom_instructions.append(custom_instruction)
-
-            kernel = Kernel(
-                [op for op in k],
-                custom_instruction,
-                i,
-            )
-            self.kernels_objs.append(kernel.convert_kernel(kernel_name, self))
-
-    def forward(self, recompute: bool = True):
-        """Execute the forward graph.
-
-        - When new ops have been added since the last call, only that new tail is
-          finalised/executed (prevents duplicate kernel IDs).
-        - When no new ops were added and `recompute=True`, the already-finalised
-          kernels are re-executed. This enables tight loops that update input
-          tensor `.values` without rebuilding the whole graph.
-
-        Note: execution does not require being inside a `with TensorContext():`
-        block; the context is temporarily set as current during execution.
-        """
-
-        prev_ctx = TensorContext.current_context
-        TensorContext.current_context = self
-        try:
-            if (
-                recompute
-                and self._forward_op_cursor == len(self.ops)
-                and self._forward_kernel_cursor == len(self.kernels_objs)
-                and len(self.ops) > 0
-            ):
-                # Inputs for kernels are captured at kernel-conversion time
-                # (DirectInput). If tensor values change, we must rebuild the
-                # kernel objects to rebind inputs.
-                self.reset_execution_state()
-                self.execute_ops(0, 0)
-                self.completed_kernels = [op for k in self.kernels for op in k]
-                self._forward_op_cursor = len(self.ops)
-                self._forward_kernel_cursor = len(self.kernels_objs)
-                return
-
-            # Execute only the new portion of the graph since the last forward().
-            self.execute_ops(self._forward_op_cursor, self._forward_kernel_cursor)
-            self.completed_kernels = [op for k in self.kernels for op in k]
-            self._forward_op_cursor = len(self.ops)
-            self._forward_kernel_cursor = len(self.kernels_objs)
-        finally:
-            TensorContext.current_context = prev_ctx
-
-    def backward(self, *, accumulate: bool = False, device_optim=None):
-        prev_ctx = TensorContext.current_context
-        TensorContext.current_context = self
-        try:
-            if not accumulate:
-                self.zero_grads()
-
-            debug_nonfinite = os.getenv("TENSOROPS_DEBUG_NONFINITE_GRADS") not in (
-                None,
-                "",
-                "0",
-            )
-            if device_optim is not None and debug_nonfinite:
-                raise RuntimeError(
-                    "Non-finite grad checks are not supported with device optimizers"
-                )
-
-            def _tensor_has_nonfinite(t: Tensor) -> bool:
-                src = t.flat if getattr(t, "flat", None) is not None else t.values
-                if src is None:
-                    return False
-                if isinstance(src, memoryview):
-                    if src.format != "f":
-                        src = src.cast("f")
-                    for v in src:
-                        if math.isnan(v) or math.isinf(v):
-                            return True
-                    return False
-                if isinstance(src, (bytearray, bytes)):
-                    for v in memoryview(src).cast("f"):
-                        if math.isnan(v) or math.isinf(v):
-                            return True
-                    return False
-                for v in src:
-                    if math.isnan(v) or math.isinf(v):
-                        return True
-                return False
-
-            # Seed gradients for true graph outputs only.
-            #
-            # Important: when fusion is enabled, a single kernel can contain many ops.
-            # Seeding *all* ops in a sink kernel (no downstream kernel deps) is wrong
-            # and corrupts gradients. Instead, seed only ops that are not consumed by
-            # any other op in the current (forward) graph.
-            forward_ops = list(self.ops)
-            consumed: set[OP] = set()
-            for op in forward_ops:
-                if not isinstance(op, OP):
-                    continue
-                for parent in getattr(op, "parents", []) or []:
-                    if isinstance(parent, OP):
-                        consumed.add(parent)
-
-            output_ops = [
-                op for op in forward_ops if isinstance(op, OP) and op not in consumed
-            ]
-            for op in output_ops:
-                op.seed_grad(1)
-
-            backward_graph_start = len(
-                self.ops
-            )  # use self.ops because this is where the ops accumulate during gradient graph building
-            backward_operands_start = len(self.operands)
-            backward_kernel_start = len(
-                self.kernels_objs
-            )  # kernel index before backward
-            custom_instr_start = len(self.all_custom_instructions)
-            for op in self.ops[::-1]:
-                if not getattr(op, "requires_grad", False):
-                    continue
-                if getattr(op, "grads", None) is None:
-                    continue
-                # Only materialise forward values for ops that need them
-                # (e.g. Max/Min masks or LeakyReLU sign checks).
-                if isinstance(op, (Max, Min, LeakyReLU, Abs)):
-                    for parent in getattr(op, "parents", []) or []:
-                        # Unwrap ShapeOP/StopGrad views
-                        p = parent
-                        while (
-                            type(p).__name__ == "ShapeOP"
-                            or type(p).__name__ == "StopGrad"
-                        ):
-                            p = getattr(p, "tensor1", p)
-                        # If parent is an OP with pending kernel result, materialise its values.
-                        if (
-                            getattr(p, "is_op", False)
-                            and getattr(p, "_pending_kernel_result", None) is not None
-                        ):
-                            _ = p.values
-                        # If parent is an OP but has no concrete flat/values, try to compute it.
-                        if (
-                            getattr(p, "is_op", False)
-                            and getattr(p, "values", None) is None
-                            and getattr(p, "flat", None) is None
-                        ):
-                            try:
-                                _ = p.compute()
-                            except Exception:
-                                # best-effort: ignore failures here and let get_grad raise if truly needed
-                                pass
-
-                op.get_grad()
-
-                if debug_nonfinite and getattr(op, "grads", None) is not None:
-                    if _tensor_has_nonfinite(op.grads):
-                        raise ValueError(
-                            f"Non-finite grads produced by {type(op).__name__} during backward()"
-                        )
-
-                if debug_nonfinite:
-                    for parent in getattr(op, "parents", []) or []:
-                        if not isinstance(parent, Tensor):
-                            continue
-                        if getattr(parent, "grads", None) is None:
-                            continue
-                        if _tensor_has_nonfinite(parent.grads):
-                            raise ValueError(
-                                f"Non-finite grads reached parent {type(parent).__name__} from {type(op).__name__}"
-                            )
-
-            eager_grads = (
-                False
-                if device_optim is not None
-                else (os.getenv("TENSOROPS_EAGER_GRADS") not in (None, "", "0"))
-            )
-            if eager_grads:
-                candidates = []
-                for t in self.operands:
-                    if isinstance(t, Tensor):
-                        candidates.append(t)
-                for op2 in self.ops:
-                    if not isinstance(op2, OP):
-                        continue
-                    for p in getattr(op2, "parents", []) or []:
-                        if isinstance(p, Tensor):
-                            candidates.append(p)
-
-                for t in set(candidates):
-                    g = getattr(t, "grads", None)
-                    if g is None:
-                        continue
-                    # If the grad is an op-expression, attempt to materialise it now.
-                    if getattr(g, "is_op", False):
-                        try:
-                            _ = g.compute()
-                        except Exception:
-                            # Best-effort; if compute fails, leave as-is and allow
-                            # downstream code to handle it (will raise when accessed).
-                            pass
-
-            def _unwrap_shapeop_parent(p):
-                while type(p).__name__ == "ShapeOP":
-                    p = getattr(p, "tensor1", p)
-                return p
-
-            needed_forward_tensors: set[OP] = set()
-            for bop in self.ops[backward_graph_start:]:
-                if not isinstance(bop, OP):
-                    continue
-                for parent in getattr(bop, "parents", []) or []:
-                    parent = _unwrap_shapeop_parent(parent)
-                    if (
-                        isinstance(parent, OP)
-                        and getattr(parent, "_pending_kernel_result", None) is not None
-                    ):
-                        needed_forward_tensors.add(parent)
-
-            for t in needed_forward_tensors:
-                _ = t.values
-
-            # Execute backward-only kernels.
-            prev_disable_fusion = self._disable_fusion
-            if device_optim is not None:
-                self._disable_fusion = True
-            try:
-                if device_optim is not None:
-                    self.execute_ops_with_device_updates(
-                        backward_graph_start,
-                        backward_kernel_start,
-                        device_optim,
-                    )
-                else:
-                    self.execute_ops(backward_graph_start, backward_kernel_start)
-            finally:
-                self._disable_fusion = prev_disable_fusion
-
-            if debug_nonfinite:
-                # After backward kernels have executed, grads should be materialised.
-                # Scan leaf tensors (operands) and any op parents for NaN/Inf.
-                candidates: set[Tensor] = set()
-                for t in self.operands:
-                    if isinstance(t, Tensor):
-                        candidates.add(t)
-                for op2 in self.ops:
-                    if not isinstance(op2, OP):
-                        continue
-                    for p in getattr(op2, "parents", []) or []:
-                        if isinstance(p, Tensor):
-                            candidates.add(p)
-
-                for t in candidates:
-                    g = getattr(t, "grads", None)
-                    if g is None:
-                        continue
-                    # Force lazy materialisation if applicable.
-                    if (
-                        getattr(g, "is_op", False)
-                        and getattr(g, "_pending_kernel_result", None) is not None
-                    ):
-                        _ = g.values
-                    if _tensor_has_nonfinite(g):
-                        raise ValueError(
-                            f"Non-finite grads found after backward execution (tensor_shape={getattr(t, 'shape', None)})"
-                        )
-
-            # Restore state to pre-backward so repeated forward/backward cycles
-            # don't accumulate stale kernels/lookups.
-            backward_ops = self.ops[backward_graph_start:]
-            self.ops = self.ops[:backward_graph_start]
-            self.operands = self.operands[:backward_operands_start]
-            self.kernels_objs = self.kernels_objs[:backward_kernel_start]
-            self.kernels = self.kernels[:backward_kernel_start]
-            self.kernel_number = backward_kernel_start
-
-            # Remove kernel bookkeeping created during backward.
-            for op in backward_ops:
-                self.kernel_lookup.pop(op, None)
-            for kid in list(self.kernel_dependencies.keys()):
-                if kid >= backward_kernel_start:
-                    self.kernel_dependencies.pop(kid, None)
-            for kid in list(self.kernel_inputs.keys()):
-                if kid >= backward_kernel_start:
-                    self.kernel_inputs.pop(kid, None)
-
-            self.locked_kernels = [
-                k for k in self.locked_kernels if k < backward_kernel_start
-            ]
-            self.all_custom_instructions = self.all_custom_instructions[
-                :custom_instr_start
-            ]
-            self._kernel_output_index = self._kernel_output_index[
-                :backward_kernel_start
-            ]
-            # Backward submission results should not pollute forward cache.
-            self._kernel_val_cache = {}
-
-            # Keep forward cursors consistent with the restored (pre-backward) graph.
-            self._forward_op_cursor = len(self.ops)
-            self._forward_kernel_cursor = len(self.kernels_objs)
-        finally:
-            TensorContext.current_context = prev_ctx
-
-    def distribute_results(self, execution_results, lim_kernels=0):
-        res_iter = iter(execution_results)
-        for i, kernel in enumerate(self.kernels[lim_kernels:]):
-            k_obj = self.kernels_objs[lim_kernels + i]
-            if k_obj is None:
-                # ShapeOP and ExpandOP need immediate execution (they're cheap view ops)
-                for op in kernel:
-                    if type(op).__name__ == "ShapeOP":
-                        # ShapeOP is a view; it forwards values/flat to its parent.
-                        pass
-                    elif type(op).__name__ == "ExpandOP":
-                        parent = op.tensor1
-                        if parent.values is None and parent.flat is None:
-                            raise ValueError(
-                                "ExpandOP execution requires parent values"
-                            )
-                        src_shape = list(parent.shape)
-                        tgt_shape = list(op.shape)
-                        data = parent.flat if parent.flat is not None else parent.values
-                        if hasattr(tensorops_backend, "tensor_expand"):
-                            result = tensorops_backend.tensor_expand(  # type: ignore[attr-defined]
-                                list(data), src_shape, tgt_shape
-                            )
-                            # Fast path: bypass setter
-                            op.memview = result
-                            op._flat = memoryview(result).cast("f")
-                            op._values = result
-                        else:
-                            # Python fallback if backend helper isn't available
-                            new_capacity = reduce(mul, tgt_shape, 1)
-                            new_values = [0.0] * new_capacity
-                            src_strides = [1] * len(src_shape)
-                            stride = 1
-                            for j in range(len(src_shape) - 1, -1, -1):
-                                src_strides[j] = stride
-                                stride *= src_shape[j]
-                            tgt_strides = [1] * len(tgt_shape)
-                            stride = 1
-                            for j in range(len(tgt_shape) - 1, -1, -1):
-                                tgt_strides[j] = stride
-                                stride *= tgt_shape[j]
-                            for out_idx in range(new_capacity):
-                                src_flat_idx = 0
-                                for dim in range(len(tgt_shape)):
-                                    coord = (out_idx // tgt_strides[dim]) % tgt_shape[
-                                        dim
-                                    ]
-                                    src_coord = 0 if src_shape[dim] == 1 else coord
-                                    src_flat_idx += src_coord * src_strides[dim]
-                                new_values[out_idx] = data[src_flat_idx]
-                            # Fast path: bypass setter
-                            op._flat = new_values
-                            op.memview = None
-                            op._values = new_values
-                continue
-
-            kernel_result = next(res_iter)
-
-            num_outputs = len(kernel_result.val)
-            num_ops = len(kernel)
-
-            if num_outputs == num_ops:
-                for j, op in enumerate(kernel):
-                    op._pending_kernel_result = kernel_result
-                    op._pending_kernel_op_index = j
-                    op._pending_ctx = self
-            elif num_outputs == 1:
-                # Assign to the last op (common for fusion)
-                op = kernel[-1]
-                op._pending_kernel_result = kernel_result
-                op._pending_kernel_op_index = 0
-                op._pending_ctx = self
-            else:
-                # Fallback: assign to last N ops
-                for j in range(num_outputs):
-                    op_idx = num_ops - num_outputs + j
-                    op = kernel[op_idx]
-                    op._pending_kernel_result = kernel_result
-                    op._pending_kernel_op_index = j
-                    op._pending_ctx = self
-
-    def distribute_results_from_ops(self, results, ops, lim=0):
-        """
-        Distributes results from a list of KernelResult objects (one per Op) back to the Ops.
-
-        Used by the MLX backend which returns a list of results corresponding 1:1 to the
-        input ops list, unlike the OpenCL backend which maps kernels to groups of ops.
-        """
-        if len(results) != len(ops):
-            raise RuntimeError(
-                f"MLX execution returned {len(results)} results for {len(ops)} ops"
-            )
-
-        for op, res in zip(ops, results):
-            # For MLX, every op (including views like ExpandOP) gets a result object.
-            # We attach it so op.values can lazy-load it.
-            # ShapeOP and StopGrad ignore this (via property overrides), which is fine.
-            op._pending_kernel_result = res
-            op._pending_kernel_op_index = 0  # 1:1 mapping means index is always 0
-            op._pending_ctx = self
-
-    def execute_ops(self, lim=0, lim_kernels=0):
-        from . import get_runtime_for_device
-        from .device import TensorOpsDevice
-
-        self.rewrite()
-        # Let backend.convert_kernel know which kernel IDs will be executed in
-        # this batch so it can avoid creating LogicalInputSource deps to kernels
-        # outside the submitted set (e.g., forward kernels during backward()).
-        self._exec_lim_kernels = lim_kernels
-        try:
-            # Fast path for APPLE/MLX: skip finalise and go straight to MLX runtime
-            # MLX can fuse at the computational graph level, so we don't need TensorOps fusion
-            if self.device == TensorOpsDevice.APPLE:
-                runtime = get_runtime_for_device(self.device)
-                ops_to_execute = self.ops[lim:]
-                res = runtime.execute_ops_graph(ops_to_execute, self)
-                # MLX runtime returns results indexed by op position, distribute them
-                self.distribute_results_from_ops(res, ops_to_execute, lim)
-                return
-
-            # Standard path: finalise kernels then execute
-            self.finalise(lim, lim_kernels)
-            valid_kernels = [
-                k for k in self.kernels_objs[lim_kernels:] if k is not None
-            ]
-            # Select runtime based on context device
-            runtime = get_runtime_for_device(self.device)
-            res = runtime.execute_graph(valid_kernels)
-            # order of kernels returned from rt is the same as the order given to rt
-            self.distribute_results(res, lim_kernels)
-        finally:
-            self._exec_lim_kernels = 0
-            self._exec_lim_kernels = 0
-
-    def execute_ops_with_device_updates(self, lim=0, lim_kernels=0, device_optim=None):
-        from . import get_runtime_for_device
-        from .device import TensorOpsDevice
-
-        if device_optim is None:
-            return self.execute_ops(lim, lim_kernels)
-
-        self.rewrite()
-        self._exec_lim_kernels = lim_kernels
-        try:
-            if self.device == TensorOpsDevice.APPLE:
-                raise RuntimeError("Device optimizers are not supported on MLX")
-
-            self.finalise(lim, lim_kernels)
-            valid_kernels = [
-                k for k in self.kernels_objs[lim_kernels:] if k is not None
-            ]
-
-            updates, skip_readback = device_optim.build_device_updates(self)
-
-            runtime = get_runtime_for_device(self.device)
-            if updates:
-                res = runtime.execute_graph_with_updates(
-                    valid_kernels,
-                    updates,
-                    skip_readback,
-                )
-            else:
-                res = runtime.execute_graph(valid_kernels)
-            self.distribute_results(res, lim_kernels)
-        finally:
-            self._exec_lim_kernels = 0
-            self._exec_lim_kernels = 0
+    def __repr__(self) -> str:
+        return f"TensorContext({len(self.ops)} operators, {len(self.operands)} inputs)"

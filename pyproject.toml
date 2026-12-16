@@ -41,6 +41,10 @@ python-source = "."
 module-name = "tensorops.tensorops_backend"
 manifest-path = "tensorops/Cargo.toml"
 
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["test_suite.py", "tests"]
+
 [build-system]
 requires = ["maturin>=1.0,<2.0"]
 build-backend = "maturin"
