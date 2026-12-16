@@ -13,7 +13,9 @@ use crate::program::{Options, Program};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::ffi;
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{IntoPyDict, PyBytes};
+use std::any::Any;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::sync::OnceLock;
@@ -38,8 +40,9 @@ struct PyGraph {
 type Outputs<'py> = (Vec<Bound<'py, PyBytes>>, HashMap<u32, Bound<'py, PyBytes>>);
 
 /// Everything that runs on the CPU in this process goes through one engine.
+static ENGINE: OnceLock<Engine<CpuDevice>> = OnceLock::new();
+
 fn engine() -> &'static Engine<CpuDevice> {
-    static ENGINE: OnceLock<Engine<CpuDevice>> = OnceLock::new();
     ENGINE.get_or_init(|| Engine::new(CpuDevice::new(CpuConfig::from_env())))
 }
 
@@ -63,9 +66,9 @@ impl PyArray {
         Ok(PyArray { array })
     }
 
-    /// Copies in a NumPy array of the same type, or raw bytes.
+    /// Copies in a NumPy array of the same type and shape, or raw bytes.
     fn write(&self, data: &Bound<'_, PyAny>) -> PyResult<()> {
-        let view = View::new(data, self.array.dtype)?;
+        let view = View::new(data, &self.array.shape, self.array.dtype)?;
         Ok(guard(|| self.array.write(view.bytes()))?)
     }
 
@@ -91,8 +94,8 @@ struct View<'py> {
 }
 
 impl<'py> View<'py> {
-    /// `data` must hold elements of this type one after another, or plain bytes.
-    fn new(data: &Bound<'py, PyAny>, dtype: DType) -> PyResult<View<'py>> {
+    /// `data` must hold elements of this type one after another in this shape, or be plain bytes.
+    fn new(data: &Bound<'py, PyAny>, shape: &[usize], dtype: DType) -> PyResult<View<'py>> {
         let mut raw = ffi::Py_buffer::new();
         // Safety: both pointers are valid, and `drop` releases what this fills in.
         let code = unsafe {
@@ -128,6 +131,16 @@ impl<'py> View<'py> {
                 dtype.name(),
                 view.raw.itemsize
             )));
+        }
+        // Safety: these flags always fill in the shape, with one number for each dimension.
+        let sizes = match view.raw.ndim {
+            0 => &[],
+            n => unsafe { std::slice::from_raw_parts(view.raw.shape, n as usize) },
+        };
+        // Plain bytes say nothing about their shape.
+        if same && !sizes.iter().map(|&d| d as usize).eq(shape.iter().copied()) {
+            let problem = format!("the array has shape {shape:?}, but the data has shape {sizes:?}");
+            return Err(PyValueError::new_err(problem));
         }
         Ok(view)
     }
@@ -387,8 +400,36 @@ fn compile_count() -> usize {
     engine().compiled()
 }
 
+thread_local! {
+    /// Keeps the engine still while this thread forks.
+    static FORKING: RefCell<Option<Box<dyn Any>>> = const { RefCell::new(None) };
+}
+
+/// A forked child gets a copy of every lock, but not of the threads that hold them, so a lock held at
+/// that moment would stay locked forever. Python calls this before a fork: the thread that forks takes
+/// the locks itself...
+#[pyfunction]
+fn before_fork() {
+    let Some(engine) = ENGINE.get() else { return };
+    // In the order that a run takes them. A run never waits for Python, so this cannot deadlock.
+    let paused = engine.pause();
+    let paused = (paused, engine.device().pause());
+    FORKING.set(Some(Box::new(paused)));
+}
+
+/// ...and releases them afterwards, in the parent and in the child.
+#[pyfunction]
+fn after_fork() {
+    FORKING.set(None);
+}
+
 #[pymodule]
 fn tensorops_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    if cfg!(unix) {
+        let (before, after) = (wrap_pyfunction!(before_fork, m)?, wrap_pyfunction!(after_fork, m)?);
+        let hooks = [("before", &before), ("after_in_parent", &after), ("after_in_child", &after)];
+        m.py().import("os")?.call_method("register_at_fork", (), Some(&hooks.into_py_dict(m.py())?))?;
+    }
     m.add_function(wrap_pyfunction!(compile_count, m)?)?;
     m.add_class::<PyArray>()?;
     m.add_class::<PyGraph>()

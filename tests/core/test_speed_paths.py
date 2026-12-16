@@ -143,6 +143,38 @@ def test_a_forked_child_can_run_programs():
     in_new_process(BIG_LAYER + textwrap.dedent(code))
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_a_child_forked_during_a_run_can_run_programs():
+    """The other thread does not exist in the child, so nothing it had locked may stay locked."""
+    code = """
+    import os, signal, threading, time
+    from tensorops_core import Array
+    want = big_layer()
+    g = Graph()
+    long = g.buffer([40_000_000], "f32")
+    total = g.op("ReduceSum", [g.op("Sin", [long])], [0])
+    zeros = Array([40_000_000], "f32")
+    def slow():
+        g.run_arrays([total], {long: zeros})
+    slow()  # Compiles.
+    start = time.perf_counter()
+    slow()
+    once = time.perf_counter() - start
+    thread = threading.Thread(target=slow)
+    thread.start()
+    time.sleep(once / 4)
+    child = os.fork()
+    if child == 0:
+        signal.alarm(10)  # Ends the child if it hangs.
+        Array([2], "f32")
+        os._exit(0 if (big_layer() == want).all() else 1)
+    thread.join()
+    slow()
+    assert os.waitpid(child, 0)[1] == 0
+    """
+    in_new_process(BIG_LAYER + textwrap.dedent(code))
+
+
 def test_debug_output_shows_speed_and_blocks():
     code = """
     x = np.ones((1024, 784), np.float32)

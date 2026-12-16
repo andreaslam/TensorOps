@@ -172,6 +172,11 @@ impl<D: Device> Engine<D> {
         &self.device
     }
 
+    /// Waits for the current run to end, and starts no other until the result is dropped.
+    pub fn pause(&self) -> impl Sized + '_ {
+        lock(&self.state)
+    }
+
     /// How many programs were compiled so far, rather than found again.
     pub fn compiled(&self) -> usize {
         lock(&self.state).compiled
@@ -219,6 +224,12 @@ impl<D: Device> Engine<D> {
         inputs: &HashMap<u32, Array<D>>,
         spare: &mut Spare<D>,
     ) -> Result<Vec<Array<D>>> {
+        // Until the results are in place, nobody else may read or write these arrays. Otherwise a write
+        // could land in memory that an assign is about to replace, and be lost.
+        let mut held = HashMap::new();
+        for array in inputs.values() {
+            held.entry(Arc::as_ptr(&array.memory)).or_insert_with(|| lock(&array.memory));
+        }
         // Whatever this run does not need again is freed at the end, so that memory from a program that
         // never comes back is not kept forever.
         let mut old = std::mem::take(spare);
@@ -233,7 +244,9 @@ impl<D: Device> Engine<D> {
             };
             ids.push(match (&memory, slot.input) {
                 (Some(memory), _) => memory.id,
-                (None, input) => lock(&inputs[&input.expect("other slots have memory")].memory).id,
+                (None, input) => {
+                    held[&Arc::as_ptr(&inputs[&input.expect("other slots have memory")].memory)].id
+                }
             });
             scratch.push(memory);
         }
@@ -268,7 +281,8 @@ impl<D: Device> Engine<D> {
 
         // Nothing can fail from here on.
         for (buffer, mut memory) in assigned {
-            std::mem::swap(&mut *lock(&inputs[&buffer].memory), &mut memory);
+            let array = held.get_mut(&Arc::as_ptr(&inputs[&buffer].memory)).expect("every input is held");
+            std::mem::swap(&mut **array, &mut memory);
             scratch.push(Some(memory));
         }
         for memory in scratch.into_iter().flatten() {

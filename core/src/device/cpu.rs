@@ -137,6 +137,11 @@ impl CpuDevice {
         self.buffers.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Waits until no kernel is running, and lets none start until the result is dropped.
+    pub fn pause(&self) -> impl Sized + '_ {
+        self.buffers()
+    }
+
     fn flags(&self) -> [&'static str; 6] {
         [
             "-O3",

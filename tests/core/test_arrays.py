@@ -1,6 +1,8 @@
 """Arrays that stay on the device between runs."""
 
 import gc
+import threading
+import time
 
 import numpy as np
 import pytest
@@ -41,20 +43,22 @@ def test_bools_are_stored_as_0_or_1():
 @pytest.mark.parametrize(
     "data, message",
     [
-        (np.zeros(5, np.float32), "needs 24 bytes, got 20"),
+        (bytes(20), "needs 24 bytes, got 20"),
+        (np.zeros(5, np.float32), "shape"),
         (np.zeros(6, np.int32), "f32"),
         (np.zeros(3, np.float64), "f32"),
         (np.zeros((6, 2), np.float32)[:, 0], "contiguous"),
         (np.zeros((3, 2), np.float32).T, "contiguous"),
         (np.zeros(6, ">f4"), "f32"),
         ([0.0] * 6, "buffer"),
+        (np.zeros((3, 2), np.float32), r"shape \[2, 3\].*\[3, 2\]"),
     ],
 )
 def test_bad_data_is_rejected(data, message):
-    a = array([1, 2, 3, 4, 5, 6])
+    a = array([[1, 2, 3], [4, 5, 6]])
     with pytest.raises(ValueError, match=message):
         a.write(data)
-    np.testing.assert_array_equal(numpy(a), [1, 2, 3, 4, 5, 6])
+    np.testing.assert_array_equal(numpy(a), [[1, 2, 3], [4, 5, 6]])
 
 
 def add_one():
@@ -169,3 +173,22 @@ def test_results_outlive_the_graph_and_the_inputs():
     y = x @ w + b
     for r in (result, unfused):
         np.testing.assert_allclose(numpy(r), np.where(y > 0, y, 0.01 * y), rtol=1e-4, atol=1e-6)
+
+
+def test_a_write_during_a_run_is_not_lost():
+    """Adding zero keeps whatever w holds, so the write must survive whether it comes before or after."""
+    g = Graph()
+    w, x = g.buffer([1], "f32"), g.buffer([40_000_000], "f32")
+    total = g.op("ReduceSum", [g.op("Sin", [x])], [0])
+    targets = [g.op("Assign", [w, g.op("Add", [w, total])])]
+    weights, zeros = array([0]), Array([40_000_000], "f32")
+    g.run_arrays(targets, {w: weights, x: zeros})  # Compiles.
+    start = time.perf_counter()
+    g.run_arrays(targets, {w: weights, x: zeros})
+    once = time.perf_counter() - start
+    thread = threading.Thread(target=g.run_arrays, args=(targets, {w: weights, x: zeros}))
+    thread.start()
+    time.sleep(once / 4)
+    weights.write(np.float32([7]))
+    thread.join()
+    np.testing.assert_array_equal(numpy(weights), [7])
