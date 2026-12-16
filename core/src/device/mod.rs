@@ -20,6 +20,8 @@ pub trait Device {
     fn write(&self, dst: BufferId, src: &[u8]) -> Result<()>;
     /// `dst` must be exactly the size of the buffer.
     fn read(&self, src: BufferId, dst: &mut [u8]) -> Result<()>;
+    /// The code that `compile` would build, for people to read.
+    fn source(&self, nests: &[LoopNest]) -> String;
     fn compile(&self, nests: &[LoopNest]) -> Result<Self::Executable>;
     /// Runs every kernel in order. `buffers` is indexed by `NestBuf::slot`, and each buffer must be
     /// as large as the graph says it is.

@@ -3,14 +3,17 @@
 //! Python refers to nodes by number. Every call into the compiler goes through `guard`.
 
 use crate::autograd;
+use crate::device::cpu::{CpuConfig, CpuDevice};
 use crate::dtype::{DType, Scalar};
 use crate::error::{guard, Error, Result};
 use crate::graph::{BinaryOp, Graph, NodeId, Op, ReduceOp, UnaryOp};
 use crate::interp::{self, HostTensor, RunResult};
+use crate::program::{Options, Program};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 impl From<Error> for PyErr {
     fn from(e: Error) -> PyErr {
@@ -31,6 +34,12 @@ struct PyGraph {
 
 type Outputs<'py> = (Vec<Bound<'py, PyBytes>>, HashMap<u32, Bound<'py, PyBytes>>);
 
+/// The one CPU device of this process.
+fn cpu() -> &'static CpuDevice {
+    static CPU: OnceLock<CpuDevice> = OnceLock::new();
+    CPU.get_or_init(|| CpuDevice::new(CpuConfig::from_env()))
+}
+
 /// Reads the extra argument of an op, such as its axes.
 fn argument<'py, T: FromPyObject<'py>>(name: &str, arg: Option<&Bound<'py, PyAny>>) -> PyResult<T> {
     let Some(arg) = arg else {
@@ -49,6 +58,13 @@ impl PyGraph {
 
     fn ids(&self, nodes: &[i64]) -> Result<Vec<NodeId>> {
         nodes.iter().map(|&n| self.id(n)).collect()
+    }
+
+    fn compile(&mut self, targets: &[i64], fuse: bool) -> Result<Program<CpuDevice>> {
+        let targets = self.ids(targets)?;
+        let mut options = Options::from_env();
+        options.fuse &= fuse;
+        Program::compile(cpu(), &mut self.graph, &targets, &options)
     }
 
     /// Input data by buffer slot.
@@ -189,23 +205,36 @@ impl PyGraph {
         Ok(grads.iter().map(|id| id.0).collect())
     }
 
+    /// How many kernels the CPU needs to compute the targets.
+    #[pyo3(signature = (targets, fuse = true))]
+    fn kernel_count(&mut self, targets: Vec<i64>, fuse: bool) -> PyResult<usize> {
+        Ok(guard(|| Ok(self.compile(&targets, fuse)?.kernel_count()))?)
+    }
+
+    /// The C code that computes the targets.
+    #[pyo3(signature = (targets, fuse = true))]
+    fn source(&mut self, targets: Vec<i64>, fuse: bool) -> PyResult<String> {
+        Ok(guard(|| Ok(self.compile(&targets, fuse)?.source()))?)
+    }
+
     /// Computes the targets. Returns their bytes, and the new value of every assigned buffer.
+    /// `device` is "cpu" for compiled code or "interp" for the slow reference version, which never
+    /// fuses.
     #[pyo3(signature = (targets, inputs, device = "interp", fuse = true))]
     fn run<'py>(
-        &self,
+        &mut self,
         py: Python<'py>,
         targets: Vec<i64>,
         inputs: HashMap<i64, Vec<u8>>,
         device: &str,
         fuse: bool,
     ) -> PyResult<Outputs<'py>> {
-        let _ = fuse; // The interpreter never fuses.
         let result: RunResult = guard(|| {
-            let targets = self.ids(&targets)?;
             let inputs = self.bindings(&inputs)?;
             match device {
-                "interp" => interp::eval(&self.graph, &targets, &inputs),
-                _ => Err(Error::Invalid(format!("unknown device {device:?}; use interp"))),
+                "interp" => interp::eval(&self.graph, &self.ids(&targets)?, &inputs),
+                "cpu" => self.compile(&targets, fuse)?.run(cpu(), &inputs),
+                _ => Err(Error::Invalid(format!("unknown device {device:?}; use cpu or interp"))),
             }
         })?;
         let bytes = |t: &HostTensor| PyBytes::new(py, &t.to_bytes());

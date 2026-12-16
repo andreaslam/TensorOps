@@ -4,7 +4,11 @@ import numpy as np
 from tensorops_core import Graph
 
 # How each tested device is asked for in Graph.run.
-DEVICE_ARGS = {"interp": {"device": "interp"}}
+DEVICE_ARGS = {
+    "interp": {"device": "interp"},
+    "cpu": {"device": "cpu"},
+    "cpu-nofuse": {"device": "cpu", "fuse": False},
+}
 DEVICES = list(DEVICE_ARGS)
 
 NUMPY_TYPES = {

@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from helpers import DEVICES, NUMPY_TYPES, full, layer, run
+from helpers import DEVICE_ARGS, DEVICES, NUMPY_TYPES, full, layer, run
 from tensorops_core import Graph
 
 pytestmark = pytest.mark.parametrize("device", DEVICES)
@@ -168,8 +168,6 @@ def test_range(dtype, device):
 
 
 def test_assign(device):
-    from helpers import DEVICE_ARGS
-
     g = Graph()
     a, b = g.buffer([2], "f32"), g.buffer([2], "f32")
     target = g.op("Assign", [a, g.op("Add", [a, b])])
@@ -184,3 +182,27 @@ def test_layer(device):
     x, w, b = (rng.normal(size=s).astype(np.float32) for s in [(6, 5), (5, 4), (4,)])
     t = x @ w + b
     np.testing.assert_allclose(run(layer, x, w, b, device=device), np.where(t > 0, t, t * 0.01), atol=1e-6)
+
+
+def test_empty_dimension(device):
+    x = np.zeros((0, 3), np.float32)
+    same(run(lambda g, x: g.op("ReduceSum", [x], [0]), x, device=device), np.zeros((1, 3), np.float32))
+    same(run(lambda g, x: g.op("ReduceProd", [x], [0]), x, device=device), np.ones((1, 3), np.float32))
+    same(run(lambda g, x: g.op("Add", [x, full(g, 1.0, "f32", [0, 3])]), x, device=device), x)
+    same(run(lambda g, x: g.op("Reshape", [x], [3, 0]), x, device=device), x.reshape(3, 0))
+    padded = run(lambda g, x: g.op("Pad", [x], [(1, 1), (0, 0)]), x, device=device)
+    same(padded, np.zeros((2, 3), np.float32))
+
+
+def test_plain_buffer_as_target(device):
+    same(run(lambda g, x: x, X, device=device), X)
+
+
+def test_swapping_two_buffers(device):
+    g = Graph()
+    a, b = g.buffer([1], "f32"), g.buffer([1], "f32")
+    one, two = np.float32([1]).tobytes(), np.float32([2]).tobytes()
+    targets = [g.op("Assign", [a, b]), g.op("Assign", [b, a])]
+    outputs, assigned = g.run(targets, {a: one, b: two}, **DEVICE_ARGS[device])
+    assert outputs == [two, one]
+    assert assigned == {a: two, b: one}

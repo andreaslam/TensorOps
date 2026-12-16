@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::{env, fs};
 
 /// Generous for any vector instruction, and the size of a typical cache line.
@@ -87,11 +87,17 @@ pub struct CpuDevice {
     config: CpuConfig,
     buffers: Mutex<HashMap<u64, Memory>>,
     next_buffer: AtomicU64,
+    version: OnceLock<String>,
 }
 
 impl CpuDevice {
     pub fn new(config: CpuConfig) -> CpuDevice {
-        CpuDevice { config, buffers: Mutex::default(), next_buffer: AtomicU64::new(0) }
+        CpuDevice {
+            config,
+            buffers: Mutex::default(),
+            next_buffer: AtomicU64::new(0),
+            version: OnceLock::new(),
+        }
     }
 
     fn buffers(&self) -> MutexGuard<'_, HashMap<u64, Memory>> {
@@ -135,6 +141,21 @@ impl CpuDevice {
         let done = child.wait_with_output().map_err(failed)?;
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         Ok((done.status.success(), text(&done.stdout), text(&done.stderr)))
+    }
+
+    /// What the compiler says about itself. Asking starts a process, so the answer is kept.
+    fn version(&self) -> Result<&str> {
+        if let Some(known) = self.version.get() {
+            return Ok(known);
+        }
+        let (ok, version, stderr) = self.compiler(&["--version"], "")?;
+        if !ok {
+            return Err(Error::MissingCompiler(format!(
+                "the C compiler {:?} does not work: {stderr}\nOn macOS, try `xcode-select --install`.",
+                self.config.compiler
+            )));
+        }
+        Ok(self.version.get_or_init(|| version))
     }
 
     /// Compiles `source` to `path`. Other processes see either no file or a whole one.
@@ -204,18 +225,16 @@ impl Device for CpuDevice {
         Ok(())
     }
 
+    fn source(&self, nests: &[LoopNest]) -> String {
+        c_source(nests)
+    }
+
     fn compile(&self, nests: &[LoopNest]) -> Result<CpuProgram> {
-        let source = c_source(nests);
-        let (ok, version, stderr) = self.compiler(&["--version"], "")?;
-        if !ok {
-            return Err(Error::MissingCompiler(format!(
-                "the C compiler {:?} does not work: {stderr}\nOn macOS, try `xcode-select --install`.",
-                self.config.compiler
-            )));
-        }
+        let source = self.source(nests);
+        let version = self.version()?;
         // Anything that could change the machine code is part of the name.
         let mut key = Sha256::new();
-        for part in [&source, &self.flags().join(" "), &version] {
+        for part in [source.as_str(), &self.flags().join(" "), version] {
             key.update(part.as_bytes());
             key.update([0]);
         }
@@ -315,7 +334,8 @@ mod tests {
             fs::write(self.0.join("version"), version).unwrap();
             let script = self.0.join("cc");
             let text = format!(
-                "#!/bin/sh\nif [ \"$1\" = --version ]; then cat '{}'; exit 0; fi\n{body}\n",
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo >> '{}'; cat '{}'; exit 0; fi\n{body}\n",
+                self.0.join("asked").display(),
                 self.0.join("version").display()
             );
             fs::write(&script, text).unwrap();
@@ -559,6 +579,15 @@ mod tests {
         let dir = TempDir::new("cache");
         assert_layer_is_right(&dir.device());
         assert_layer_is_right(&CpuDevice::new(dir.fake_compiler("exit 1")));
+    }
+
+    #[test]
+    fn the_compiler_version_is_asked_for_once() {
+        let dir = TempDir::new("version");
+        let d = CpuDevice::new(dir.fake_compiler("exec clang \"$@\""));
+        assert_layer_is_right(&d);
+        assert_layer_is_right(&d);
+        assert_eq!(fs::read_to_string(dir.0.join("asked")).unwrap().lines().count(), 1);
     }
 
     #[test]

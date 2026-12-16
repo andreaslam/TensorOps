@@ -1,6 +1,8 @@
 """Mistakes must raise a clear error, never return a wrong answer."""
 
+import numpy as np
 import pytest
+from helpers import DEVICE_ARGS, DEVICES, run
 from tensorops_core import Graph
 
 
@@ -48,13 +50,38 @@ def test_constant_that_does_not_fit():
             g.const(value, dtype)
 
 
-def test_bad_bindings():
+@pytest.mark.parametrize("device", DEVICES)
+def test_bad_bindings(device):
+    args = DEVICE_ARGS[device]
     g = Graph()
     a = g.buffer([2], "f32")
     total = g.op("Add", [a, a])
     with pytest.raises(ValueError, match="8 bytes"):
-        g.run([total], {a: bytes(7)})
+        g.run([total], {a: bytes(7)}, **args)
     with pytest.raises(ValueError, match="no data"):
-        g.run([total], {})
+        g.run([total], {}, **args)
     with pytest.raises(ValueError, match="not a buffer"):
-        g.run([total], {a: bytes(8), total: bytes(8)})
+        g.run([total], {a: bytes(8), total: bytes(8)}, **args)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("index", [-1, 5])
+def test_gather_out_of_range(index, device):
+    x, i = np.zeros(5, np.float32), np.array([0, index])
+    with pytest.raises(RuntimeError, match="Gather.*out of range"):
+        run(lambda g, x, i: g.op("Gather", [x, i], 0), x, i, device=device)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name", ["IDiv", "Mod"])
+def test_integer_division_by_zero(name, device):
+    with pytest.raises(RuntimeError, match="division by zero"):
+        run(lambda g, a, b: g.op(name, [a, b]), np.array([1, 1]), np.array([1, 0]), device=device)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_unused_assign_target_still_needs_data(device):
+    g = Graph()
+    a, b = g.buffer([1], "f32"), g.buffer([1], "f32")
+    with pytest.raises(ValueError, match="no data"):
+        g.run([g.op("Assign", [a, b])], {b: bytes(4)}, **DEVICE_ARGS[device])

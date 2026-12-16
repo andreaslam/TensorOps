@@ -12,6 +12,7 @@ pub mod graph;
 pub mod index;
 pub mod interp;
 pub mod lower;
+pub mod program;
 #[cfg(feature = "python")]
 mod python;
 pub mod scalar_ops;
