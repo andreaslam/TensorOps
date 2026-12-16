@@ -122,7 +122,7 @@ pub fn eval(g: &Graph, targets: &[NodeId], inputs: &HashMap<u32, HostTensor>) ->
                 }
                 out
             }
-            Op::Reshape => src[0].data.clone(),
+            Op::Reshape | Op::Detach => src[0].data.clone(),
             Op::Expand => positions(&n.shape)
                 .map(|p| {
                     src[0].at(&p.iter().zip(&src[0].shape).map(|(&p, &d)| p.min(d - 1)).collect::<Vec<_>>())

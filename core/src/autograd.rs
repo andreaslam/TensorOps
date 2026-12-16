@@ -121,7 +121,7 @@ fn inputs_gradients(g: &mut Graph, id: NodeId, out: NodeId) -> Result<Vec<(NodeI
         },
         // Rounding to an integer, or coming from one, has no useful slope.
         Op::Cast if g.node(x).dtype == DType::F32 && node.dtype == DType::F32 => out,
-        Op::Cast => return Ok(vec![]),
+        Op::Cast | Op::Detach => return Ok(vec![]),
         Op::Reduce(ReduceOp::Sum, _) => g.expand(out, &shape)?,
         Op::Reduce(ReduceOp::Max, axes) => {
             let largest = g.expand(id, &shape)?;

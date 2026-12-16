@@ -277,6 +277,7 @@ impl Builder<'_> {
                 let index = self.g.binary(Mod, index, n)?;
                 self.g.gather(x, axis, index)?
             }
+            20 if self.rng.next(3) == 0 => self.g.detach(x)?,
             20 => {
                 let to = self.any_type();
                 self.g.cast(x, to)?

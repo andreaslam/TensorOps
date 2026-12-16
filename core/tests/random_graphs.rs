@@ -136,5 +136,5 @@ fn random_graphs_use_every_primitive() {
             seen.insert(if kind.starts_with("Const") { "Const".to_string() } else { kind.to_string() });
         }
     }
-    assert_eq!(seen.len(), 32, "{seen:?}");
+    assert_eq!(seen.len(), 33, "{seen:?}");
 }

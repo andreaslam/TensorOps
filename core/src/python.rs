@@ -275,6 +275,7 @@ impl PyGraph {
             "ReduceProd" => reduce(ReduceOp::Prod)?,
             "Where" => (3, Box::new(|g, s| g.where_(s[0], s[1], s[2]))),
             "Assign" => (2, Box::new(|g, s| g.assign(s[0], s[1]))),
+            "Detach" => (1, Box::new(|g, s| g.detach(s[0]))),
             "Cast" => {
                 let to = DType::parse(&argument::<String>(name, arg)?)?;
                 (1, Box::new(move |g, s| g.cast(s[0], to)))

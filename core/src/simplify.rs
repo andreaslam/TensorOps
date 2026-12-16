@@ -65,6 +65,8 @@ fn rewrite(g: &mut Graph, id: NodeId) -> Result<Option<NodeId>> {
             Some(_) => Some(n.src[2]),
             None => (n.src[1] == n.src[2]).then_some(n.src[1]),
         },
+        // It only matters to gradients, which are worked out before this.
+        Op::Detach => Some(x),
         Op::Cast => (inner.dtype == n.dtype).then_some(x),
         Op::Reduce(op, axes) => {
             let real: Vec<usize> = axes.iter().copied().filter(|&a| inner.shape[a] != 1).collect();

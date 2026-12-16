@@ -240,6 +240,7 @@ impl Lowering<'_> {
             Op::Buffer { .. } | Op::Assign => {
                 unreachable!("buffers are inputs, and assigns are looked through")
             }
+            Op::Detach => unreachable!("the simplifier removes it"),
             Op::Const(v) => Expr::Const(*v),
             Op::Range => Expr::Index(at[0].clone(), n.dtype),
             Op::Cast => Expr::Cast(n.dtype, same(0)),

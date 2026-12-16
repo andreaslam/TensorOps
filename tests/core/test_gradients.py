@@ -275,3 +275,37 @@ def test_bad_requests(device):
         g.grad(total(g, g.op("Assign", [x, g.op("Exp", [x])])), [x])
     with pytest.raises(ValueError, match="999"):
         g.grad(total(g, x), [999])
+
+
+def test_detach_blocks_the_gradient(device):
+    """x * detach(x): only the first x gets a gradient."""
+    check_grad(
+        lambda g, x: g.op("Mul", [x, g.op("Detach", [x])]),
+        lambda x: x * x.detach(),
+        f32(2, 3),
+        device=device,
+        numeric=False,
+    )
+
+
+def test_detached_loss_has_zero_gradient(device):
+    def build(g, x):
+        return g.grad(total(g, g.op("Detach", [x])), [x])
+
+    np.testing.assert_array_equal(run_many(build, f32(2, 3), device=device)[0], [0, 0])
+
+
+def test_detach_costs_no_kernel(device):
+    def kernels(detach):
+        g = Graph()
+        y = g.op("Exp", [g.buffer([4], "f32")])
+        y = g.op("Detach", [y]) if detach else y
+        return g.kernel_count([g.op("Add", [y, full(g, 1.0, "f32", [4])])])
+
+    assert kernels(True) == kernels(False) == 1
+
+
+def test_detach_keeps_any_type(device):
+    x = np.array([1, 2], np.int64)
+    got = run_many(lambda g, x: [g.op("Detach", [x])], x, device=device)[0]
+    assert got.dtype == np.int64 and got.tolist() == [1, 2]

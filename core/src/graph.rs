@@ -52,6 +52,8 @@ pub enum Op {
     /// `0, 1, 2, ...`
     Range,
     Cast,
+    /// The same value, but no gradient passes through it.
+    Detach,
     Unary(UnaryOp),
     Binary(BinaryOp),
     /// Inputs: condition, value if true, value if false.
@@ -166,6 +168,11 @@ impl Graph {
     pub fn cast(&mut self, x: NodeId, to: DType) -> Result<NodeId> {
         let shape = self.node(x).shape.clone();
         self.push(Op::Cast, vec![x], to, shape)
+    }
+
+    pub fn detach(&mut self, x: NodeId) -> Result<NodeId> {
+        let Node { dtype, shape, .. } = self.node(x).clone();
+        self.push(Op::Detach, vec![x], dtype, shape)
     }
 
     pub fn unary(&mut self, op: UnaryOp, x: NodeId) -> Result<NodeId> {
