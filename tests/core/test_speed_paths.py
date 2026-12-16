@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from helpers import layer, run
 
 sys.path.insert(0, str(Path(__file__).parents[2] / "benchmarks"))
 import mnist_step  # noqa: E402
@@ -30,3 +31,15 @@ def test_training_step_matches_pytorch():
         want.backward()
         optimiser.step()
         np.testing.assert_allclose(loss, want.item(), rtol=1e-4)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cpu-nofuse"])
+@pytest.mark.parametrize("width", [1, 3, 10, 16, 17, 250])
+def test_layers_that_do_not_fill_a_block(width, device):
+    """Outputs are computed 4 rows by 16 columns at a time, and these sizes leave some over."""
+    rng = np.random.default_rng(width)
+    for batch in (1, 3, 4, 5, 17):
+        x, w, b = (rng.uniform(-1, 1, s).astype(np.float32) for s in ((batch, 20), (20, width), (width,)))
+        y = x @ w + b
+        want = np.where(y > 0, y, 0.01 * y)
+        np.testing.assert_allclose(run(layer, x, w, b, device=device), want, rtol=1e-5, atol=1e-6)

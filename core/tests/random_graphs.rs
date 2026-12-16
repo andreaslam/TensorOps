@@ -72,7 +72,7 @@ fn compiled_matches_interpreter() {
     let seeds =
         std::env::var("TENSOROPS_FUZZ").map_or(100, |n| n.parse().expect("TENSOROPS_FUZZ is a number"));
     let cache_dir = std::env::temp_dir().join(format!("tensorops-random-{}", std::process::id()));
-    let config = CpuConfig { cache_dir: cache_dir.clone(), contract: false, ..CpuConfig::from_env() };
+    let config = CpuConfig { cache_dir: cache_dir.clone(), exact: true, ..CpuConfig::from_env() };
     let next = AtomicU64::new(1);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let failures: Vec<String> = std::thread::scope(|s| {

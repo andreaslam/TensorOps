@@ -202,6 +202,37 @@ impl Idx {
         })
     }
 
+    /// This with variable `id` replaced by `by`, simplified again. `by` must stay in the variable's
+    /// range.
+    pub fn substitute(&self, id: u32, by: &Idx) -> Idx {
+        self.terms.iter().fold(Idx::constant(self.constant), |sum, (atom, k)| {
+            let new = match atom {
+                Atom::Var { id: this, .. } if *this == id => by.clone(),
+                Atom::Var { .. } => Idx::atom(atom.clone()),
+                Atom::Div(inner, c) => inner.substitute(id, by).div(*c),
+                Atom::Mod(inner, c) => inner.substitute(id, by).modulo(*c),
+                Atom::Assume { inner, lo, hi } => {
+                    let inner = Box::new(inner.substitute(id, by));
+                    Idx::atom(Atom::Assume { inner, lo: *lo, hi: *hi })
+                }
+            };
+            sum.add(&new.scale(*k))
+        })
+    }
+
+    /// How far this moves when variable `id` grows by one, or `None` if that is not always the same.
+    pub fn step(&self, id: u32) -> Option<i64> {
+        self.terms.iter().try_fold(0, |sum, (atom, k)| {
+            let step = match atom {
+                Atom::Var { id: this, .. } => (*this == id) as i64,
+                Atom::Assume { inner, .. } => inner.step(id)?,
+                Atom::Div(inner, _) | Atom::Mod(inner, _) if inner.step(id) == Some(0) => 0,
+                _ => return None,
+            };
+            Some(sum + k * step)
+        })
+    }
+
     /// How long this is when written out, counted in terms.
     pub fn size(&self) -> usize {
         let inside = |atom: &Atom| match atom {
@@ -383,6 +414,50 @@ mod tests {
         assert_eq!(v.div(4).scale(3).add(&v.modulo(5)).to_string(), "3*(v0/4) + v0%5");
         assert_eq!(v.scale(-1).add(&Idx::constant(23)).to_string(), "-v0 + 23");
         assert_eq!(v.add(&Idx::constant(1)).div(5).to_string(), "(v0 + 1)/5");
+    }
+
+    #[test]
+    fn substitute_changes_nothing_but_the_variable() {
+        let mut rng = Rng(7);
+        for _ in 0..300 {
+            // v0 in 0..24 becomes 4*v1 + v2. A second variable, v9, must be left alone.
+            let (v, other) = (Idx::var(0, 24), Idx::var(9, 5));
+            let mut e = v.clone();
+            for _ in 0..4 {
+                let k = rng.next(6) as i64 + 1;
+                e = match rng.next(4) {
+                    0 => e.div(k),
+                    1 => e.modulo(k),
+                    2 => e.scale(k).add(&v),
+                    _ => e.add(&other).add(&Idx::constant(k)),
+                };
+            }
+            let by = Idx::var(1, 6).scale(4).add(&Idx::var(2, 4));
+            let new = e.substitute(0, &by);
+            for a in 0..6 {
+                for b in 0..4 {
+                    for c in 0..5 {
+                        let vars = |id: u32| {
+                            [4 * a + b, a, b][id.min(2) as usize] * (id != 9) as i64 + c * (id == 9) as i64
+                        };
+                        assert_eq!(new.eval(&vars), e.eval(&vars), "{e} became {new}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn step_is_how_far_the_index_moves() {
+        let (v, w) = (Idx::var(0, 24), Idx::var(1, 5));
+        let e = v.scale(3).add(&w.modulo(3)).add(&Idx::constant(2));
+        assert_eq!(e.step(0), Some(3));
+        assert_eq!(e.step(1), None);
+        assert_eq!(e.step(2), Some(0));
+        assert_eq!(v.div(4).step(0), None);
+        assert_eq!(v.modulo(3).step(0), None);
+        let inner = Box::new(v.add(&Idx::constant(-2)));
+        assert_eq!(Idx::atom(Atom::Assume { inner, lo: 0, hi: 9 }).scale(2).step(0), Some(2));
     }
 
     /// Whether any division or remainder is left.

@@ -133,35 +133,42 @@ impl<D: Device> Program<D> {
 
         let slot_of = |id: NodeId| *inputs.get(&id).unwrap_or_else(|| &written[&id]);
         let mut nests: Vec<LoopNest> = vec![];
-        let mut descriptions = vec![];
+        // How many of the nests belong to each kernel, and what to print about it.
+        let mut parts = vec![];
         for k in &kernels {
             let shape = &g.node(k.root).shape;
             if shape.contains(&0) {
                 continue; // Nothing to compute.
             }
-            let nest = lower(g, k, &format!("k{}", nests.len()), written[&k.root], &slot_of);
-            let reduce: Vec<usize> = nest.reduce.iter().flat_map(|r| &r.loops).map(|l| l.size).collect();
-            descriptions.push(format!(
-                "{}: output {shape:?}, reduce {reduce:?}, {} buffers",
-                nest.name,
-                nest.bufs.len()
-            ));
-            nests.push(nest);
+            let nest = lower(g, k, &format!("k{}", parts.len()), written[&k.root], &slot_of);
+            let reduce: Vec<usize> =
+                (nest.reduce.iter().flat_map(|r| &r.passes)).flat_map(|p| &p.loops).map(|l| l.size).collect();
+            let description =
+                format!("{}: output {shape:?}, reduce {reduce:?}, {} buffers", nest.name, nest.bufs.len());
+            let optimised = dev.optimise(nest);
+            parts.push((optimised.len(), description));
+            nests.extend(optimised);
         }
         let source = dev.source(&nests);
         if opts.debug >= 3 {
             eprintln!("{source}");
         }
-        // Timing each kernel needs a separate call for each.
-        let at_once = if opts.debug >= 1 { 1 } else { nests.len().max(1) };
-        let steps = nests.chunks(at_once).zip(descriptions);
-        let steps = steps
-            .map(|(nests, description)| Ok(Step { executable: dev.compile(nests)?, description }))
-            .collect::<Result<_>>()?;
+        let kernels = parts.len();
+        if opts.debug == 0 && kernels > 0 {
+            // Only timing each kernel needs a separate call for each.
+            parts = vec![(nests.len(), String::new())];
+        }
+        let mut left = &nests[..];
+        let mut steps = vec![];
+        for (count, description) in parts {
+            let (now, later) = left.split_at(count);
+            steps.push(Step { executable: dev.compile(now)?, description });
+            left = later;
+        }
         Ok(Program {
             steps,
             source,
-            kernels: nests.len(),
+            kernels,
             slots,
             expected,
             outputs: outputs[first_target..].iter().map(|id| written[id]).collect(),

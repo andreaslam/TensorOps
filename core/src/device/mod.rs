@@ -20,6 +20,11 @@ pub trait Device {
     fn write(&self, dst: BufferId, src: &[u8]) -> Result<()>;
     /// `dst` must be exactly the size of the buffer.
     fn read(&self, src: BufferId, dst: &mut [u8]) -> Result<()>;
+    /// Rewrites one kernel in whatever way suits this device. The nests returned run in its place, in
+    /// order.
+    fn optimise(&self, nest: LoopNest) -> Vec<LoopNest> {
+        vec![nest]
+    }
     /// The code that `compile` would build, for people to read.
     fn source(&self, nests: &[LoopNest]) -> String;
     fn compile(&self, nests: &[LoopNest]) -> Result<Self::Executable>;

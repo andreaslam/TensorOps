@@ -9,7 +9,7 @@ use crate::graph::{BinaryOp, Graph, NodeId, Op, ReduceOp, UnaryOp};
 use crate::index::{flatten, through_movement, Idx, InRange};
 use crate::scalar_ops::reduce_start;
 use crate::schedule::{value_of, KernelSpec};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// Shared, so that a value used twice is only computed once.
@@ -60,6 +60,28 @@ impl Expr {
             Expr::Gate { value, .. } | Expr::Gather { value, .. } => value.dtype(),
         }
     }
+
+    fn children(&self) -> Vec<&ExprRef> {
+        match self {
+            Expr::Const(_) | Expr::Index(..) | Expr::Load { .. } | Expr::Acc(_) => vec![],
+            Expr::Cast(_, a) | Expr::Unary(_, a) | Expr::Gate { value: a, .. } => vec![a],
+            Expr::Binary(_, a, b) | Expr::Gather { index: a, value: b, .. } => vec![a, b],
+            Expr::Where(a, b, c) => vec![a, b, c],
+        }
+    }
+}
+
+/// Every distinct expression needed for `roots`, shared ones once.
+pub fn expressions<'a>(roots: impl IntoIterator<Item = &'a ExprRef>) -> Vec<&'a ExprRef> {
+    let mut stack: Vec<_> = roots.into_iter().collect();
+    let (mut seen, mut out) = (HashSet::new(), vec![]);
+    while let Some(e) = stack.pop() {
+        if seen.insert(Rc::as_ptr(e)) {
+            out.push(e);
+            stack.extend(e.children());
+        }
+    }
+    out
 }
 
 /// `for v{id} in 0..size`.
@@ -73,6 +95,13 @@ pub struct LoopVar {
 pub struct ReduceNest {
     pub op: ReduceOp,
     pub start: Scalar,
+    /// Run one after another, all adding to the same running totals.
+    pub passes: Vec<ReducePass>,
+}
+
+/// Adds `value` to the running total at each position of `loops`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReducePass {
     pub loops: Vec<LoopVar>,
     pub value: ExprRef,
 }
@@ -85,15 +114,22 @@ pub struct NestBuf {
 }
 
 /// For each position of `loops`: run the reduce if there is one, then store `value` at `store_at`.
+///
+/// `block` holds small loops of fixed size that split this further. They run inside the reduce, with a
+/// running total for each position, and again around the store. So a block of outputs is computed in
+/// one go, which clang turns into vector instructions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoopNest {
     pub name: String,
     /// The first is the output. It is never also an input.
     pub bufs: Vec<NestBuf>,
     pub loops: Vec<LoopVar>,
+    pub block: Vec<LoopVar>,
     pub reduce: Option<ReduceNest>,
     pub store_at: Idx,
     pub value: ExprRef,
+    /// The first number that no variable uses yet.
+    pub next_var: u32,
 }
 
 /// `output` is the slot to write to, and `slot_of` gives the slot of each input.
@@ -114,9 +150,11 @@ pub fn lower(
         name: name.to_string(),
         bufs,
         loops,
+        block: vec![],
         reduce: state.reduce,
         store_at: flatten(&root.shape, &at),
         value,
+        next_var: state.next_var,
     }
 }
 
@@ -190,7 +228,7 @@ impl Lowering<'_> {
                 }
                 let value = self.expr(n.src[0], inner);
                 let start = reduce_start(*op, n.dtype, sizes.contains(&0));
-                self.reduce = Some(ReduceNest { op: *op, start, loops, value });
+                self.reduce = Some(ReduceNest { op: *op, start, passes: vec![ReducePass { loops, value }] });
                 Expr::Acc(n.dtype)
             }
             Op::Gather { axis } => {
@@ -222,7 +260,6 @@ mod tests {
     use crate::schedule::schedule;
     use crate::simplify::simplify;
     use crate::testing::layer;
-    use std::collections::HashSet;
 
     /// Schedules and lowers. Each node's slot is simply its number.
     fn lower_all(g: &Graph, targets: &[NodeId]) -> Vec<LoopNest> {
@@ -237,27 +274,10 @@ mod tests {
         all.remove(0)
     }
 
-    fn children(e: &Expr) -> Vec<&ExprRef> {
-        match e {
-            Expr::Const(_) | Expr::Index(..) | Expr::Load { .. } | Expr::Acc(_) => vec![],
-            Expr::Cast(_, a) | Expr::Unary(_, a) | Expr::Gate { value: a, .. } => vec![a],
-            Expr::Binary(_, a, b) | Expr::Gather { index: a, value: b, .. } => vec![a, b],
-            Expr::Where(a, b, c) => vec![a, b, c],
-        }
-    }
-
-    /// Every distinct expression in a kernel, shared ones once.
+    /// Every distinct expression in a kernel.
     fn expressions(nest: &LoopNest) -> Vec<&ExprRef> {
-        let mut stack = vec![&nest.value];
-        stack.extend(nest.reduce.as_ref().map(|r| &r.value));
-        let (mut seen, mut out) = (HashSet::new(), vec![]);
-        while let Some(e) = stack.pop() {
-            if seen.insert(Rc::as_ptr(e)) {
-                out.push(e);
-                stack.extend(children(e));
-            }
-        }
-        out
+        let passes = nest.reduce.iter().flat_map(|r| &r.passes);
+        super::expressions(passes.map(|p| &p.value).chain([&nest.value]))
     }
 
     /// `(slot, index)` of every load, sorted.
@@ -293,7 +313,7 @@ mod tests {
         assert_eq!(nest.store_at.to_string(), "256*v0 + v1");
         assert_eq!(nest.bufs[0].slot, y.0 as usize);
         let reduce = nest.reduce.as_ref().unwrap();
-        assert_eq!(sizes(&reduce.loops), [(2, 784)]);
+        assert_eq!(sizes(&reduce.passes[0].loops), [(2, 784)]);
         assert_eq!((reduce.op, reduce.start), (ReduceOp::Sum, Scalar::F32(-0.0)));
         let want = [(0, "784*v0 + v2"), (1, "v1 + 256*v2"), (2, "v1")].map(|(s, at)| (s, at.to_string()));
         assert_eq!(loads(&nest), want);
@@ -376,7 +396,7 @@ mod tests {
         let nest = lower_one(&g, y);
         assert_eq!(sizes(&nest.loops), [(0, 5)]);
         let reduce = nest.reduce.as_ref().unwrap();
-        assert_eq!(sizes(&reduce.loops), [(4, 3)]);
+        assert_eq!(sizes(&reduce.passes[0].loops), [(4, 3)]);
         assert_eq!(reduce.start, Scalar::I32(i32::MIN));
         assert!(matches!(*nest.value, Expr::Acc(DType::I32)));
         assert_eq!(loads(&nest), [(0, "3*v0 + v4".to_string())]);

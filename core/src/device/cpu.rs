@@ -6,6 +6,7 @@ use crate::codegen::c::{c_source, BAD_INDEX, DIVIDED_BY_ZERO};
 use crate::device::{BufferId, Device};
 use crate::error::{Error, Result};
 use crate::lower::LoopNest;
+use crate::tile::{tile, TileRules};
 use libloading::Library;
 use sha2::{Digest, Sha256};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
@@ -21,13 +22,17 @@ use std::{env, fs};
 /// Generous for any vector instruction, and the size of a typical cache line.
 const ALIGNMENT: usize = 64;
 
+/// The fastest of several sizes tried on an M5 Pro. The 64 running totals fill half of the 32 vector
+/// registers, which leaves room for the numbers being read.
+const TILES: TileRules = TileRules { rows: 4, columns: 16 };
+
 #[derive(Debug, Clone)]
 pub struct CpuConfig {
     pub compiler: String,
     pub cache_dir: PathBuf,
-    /// Adds products to a running sum with one instruction that rounds once. Faster and more accurate,
-    /// but not bit-for-bit what the interpreter computes.
-    pub contract: bool,
+    /// Gives bit-for-bit the interpreter's answers, for tests. Otherwise, adding a product to a running
+    /// sum is one instruction that rounds once, which is faster and more accurate.
+    pub exact: bool,
 }
 
 impl CpuConfig {
@@ -39,7 +44,7 @@ impl CpuConfig {
             home.join(caches).join("tensorops")
         });
         let compiler = env::var("TENSOROPS_CC").unwrap_or_else(|_| "clang".into());
-        CpuConfig { compiler, cache_dir, contract: true }
+        CpuConfig { compiler, cache_dir, exact: false }
     }
 }
 
@@ -225,8 +230,12 @@ impl Device for CpuDevice {
         Ok(())
     }
 
+    fn optimise(&self, nest: LoopNest) -> Vec<LoopNest> {
+        tile(nest, &TILES)
+    }
+
     fn source(&self, nests: &[LoopNest]) -> String {
-        c_source(nests, self.config.contract)
+        c_source(nests, self.config.exact)
     }
 
     fn compile(&self, nests: &[LoopNest]) -> Result<CpuProgram> {
@@ -321,7 +330,7 @@ mod tests {
         }
 
         fn config(&self) -> CpuConfig {
-            CpuConfig { compiler: "clang".into(), cache_dir: self.0.join("cache"), contract: true }
+            CpuConfig { compiler: "clang".into(), cache_dir: self.0.join("cache"), exact: false }
         }
 
         fn device(&self) -> CpuDevice {

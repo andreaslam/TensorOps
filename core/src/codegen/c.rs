@@ -5,8 +5,8 @@
 
 use crate::dtype::{DType, Scalar};
 use crate::graph::{BinaryOp, ReduceOp, UnaryOp};
-use crate::index::InRange;
-use crate::lower::{Expr, ExprRef, LoopNest, LoopVar};
+use crate::index::{flatten, Idx, InRange};
+use crate::lower::{Expr, ExprRef, LoopNest, LoopVar, NestBuf};
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::rc::Rc;
@@ -53,11 +53,11 @@ const HELPERS: [(&str, &str); 11] = [
 /// One C file holding a function for each kernel: `int32_t NAME(void *const *b)`. `b` is the
 /// program's list of buffers, and the result is 0 or one of the codes above.
 ///
-/// With `join`, adding a product to a running sum is one instruction that rounds once. Nowhere else:
+/// Unless `exact`, adding a product to a running sum is one instruction that rounds once. Nowhere else:
 /// two kernels may compute the same value, and both must get the same bits. A reduce is never computed
 /// twice.
-pub fn c_source(nests: &[LoopNest], join: bool) -> String {
-    let kernels: Vec<String> = nests.iter().map(|nest| kernel(nest, join)).collect();
+pub fn c_source(nests: &[LoopNest], exact: bool) -> String {
+    let kernels: Vec<String> = nests.iter().map(|nest| kernel(nest, exact)).collect();
     let mut out = String::from("#include <math.h>\n#include <stdint.h>\n");
     for (name, text) in HELPERS {
         if kernels.iter().any(|k| k.contains(&format!("{name}("))) {
@@ -96,40 +96,57 @@ fn literal(v: Scalar) -> String {
     }
 }
 
-fn kernel(nest: &LoopNest, join: bool) -> String {
-    let mut p = Printer { text: String::new(), depth: 1, next: 0, scopes: vec![HashMap::new()] };
-    for (i, buf) in nest.bufs.iter().enumerate() {
-        let (ty, slot) = (c_type(buf.dtype), buf.slot);
-        match i {
-            // `restrict` promises that nothing else points at the output, so stores cannot change inputs.
-            0 => p.line(&format!("{ty} *restrict out = b[{slot}];")),
-            _ => p.line(&format!("const {ty} *in{i} = b[{slot}];")),
+fn kernel(nest: &LoopNest, exact: bool) -> String {
+    // With a block, there is a running total for each of its positions.
+    let sizes: Vec<usize> = nest.block.iter().map(|l| l.size).collect();
+    let totals: usize = sizes.iter().product();
+    let acc = match nest.block[..] {
+        [] => "acc".to_string(),
+        _ => {
+            let at: Vec<Idx> = nest.block.iter().map(|l| Idx::var(l.id, l.size)).collect();
+            format!("acc[{}]", flatten(&sizes, &at))
         }
-    }
+    };
+    let mut p = Printer { text: String::new(), depth: 1, next: 0, acc, scopes: vec![HashMap::new()] };
+    // `restrict` promises that nothing else points at the output, so that stores cannot change inputs.
+    // clang needs that to use vectors, but only believes it about arguments. Hence the two functions.
+    let parameter = |(i, buf): (usize, &NestBuf)| match i {
+        0 => format!("{} *restrict out", c_type(buf.dtype)),
+        _ => format!("const {} *in{i}", c_type(buf.dtype)),
+    };
+    let parameters: Vec<String> = nest.bufs.iter().enumerate().map(parameter).collect();
+    let arguments: Vec<String> = nest.bufs.iter().map(|buf| format!("b[{}]", buf.slot)).collect();
     p.open_loops(&nest.loops);
     if let Some(r) = &nest.reduce {
         let dtype = r.start.dtype();
-        p.line(&format!("{} acc = {};", c_type(dtype), literal(r.start)));
-        p.open_loops(&r.loops);
-        p.scopes.push(HashMap::new());
-        let next = match (r.op, &*r.value) {
-            (ReduceOp::Sum, Expr::Binary(BinaryOp::Mul, a, b)) if join && dtype == DType::F32 => {
-                let (x, y) = (p.value(a), p.value(b));
-                format!("fmaf({x}, {y}, acc)")
-            }
-            (ReduceOp::Sum, _) => format!("acc + {}", p.value(&r.value)),
-            (ReduceOp::Prod, _) => format!("acc * {}", p.value(&r.value)),
-            (ReduceOp::Max, _) => format!("max_{}(acc, {})", dtype.name(), p.value(&r.value)),
-        };
-        p.line(&format!("acc = {next};"));
-        p.scopes.pop();
-        p.close(r.loops.len());
+        let (ty, start) = (c_type(dtype), literal(r.start));
+        if nest.block.is_empty() {
+            p.line(&format!("{ty} acc = {start};"));
+        } else {
+            p.line(&format!("{ty} acc[{totals}];"));
+            p.line(&format!("for (int i = 0; i < {totals}; i++) acc[i] = {start};"));
+        }
+        for pass in &r.passes {
+            p.open_loops(&pass.loops);
+            p.open_loops(&nest.block);
+            p.scopes.push(HashMap::new());
+            let next = p.add_to_total(r.op, &pass.value, exact);
+            p.line(&format!("{} = {next};", p.acc));
+            p.scopes.pop();
+            p.close(pass.loops.len() + nest.block.len());
+        }
     }
+    p.open_loops(&nest.block);
     let value = p.value(&nest.value);
     p.line(&format!("out[{}] = {value};", nest.store_at));
-    p.close(nest.loops.len());
+    p.close(nest.loops.len() + nest.block.len());
     p.line("return 0;");
-    format!("int32_t {}(void *const *b) {{\n{}}}\n", nest.name, p.text)
+    let (name, body) = (&nest.name, p.text);
+    let (parameters, arguments) = (parameters.join(", "), arguments.join(", "));
+    format!(
+        "static int32_t {name}_body({parameters}) {{\n{body}}}\n\n\
+         int32_t {name}(void *const *b) {{\n    return {name}_body({arguments});\n}}\n"
+    )
 }
 
 struct Printer {
@@ -137,6 +154,8 @@ struct Printer {
     depth: usize,
     /// Number of the next variable.
     next: usize,
+    /// The running total of the kernel's reduce.
+    acc: String,
     /// The variable holding each value printed so far, one map for each pair of braces that limits
     /// where its variables can be used.
     scopes: Vec<HashMap<*const Expr, String>>,
@@ -161,6 +180,20 @@ impl Printer {
         }
     }
 
+    /// The running total after `value` is added to it.
+    fn add_to_total(&mut self, op: ReduceOp, value: &ExprRef, exact: bool) -> String {
+        let (acc, dtype) = (self.acc.clone(), value.dtype());
+        match (op, &**value) {
+            (ReduceOp::Sum, Expr::Binary(BinaryOp::Mul, a, b)) if !exact && dtype == DType::F32 => {
+                let (x, y) = (self.value(a), self.value(b));
+                format!("fmaf({x}, {y}, {acc})")
+            }
+            (ReduceOp::Sum, _) => format!("{acc} + {}", self.value(value)),
+            (ReduceOp::Prod, _) => format!("{acc} * {}", self.value(value)),
+            (ReduceOp::Max, _) => format!("max_{}({acc}, {})", dtype.name(), self.value(value)),
+        }
+    }
+
     fn new_name(&mut self) -> String {
         self.next += 1;
         format!("t{}", self.next - 1)
@@ -175,7 +208,7 @@ impl Printer {
         let ty = c_type(e.dtype());
         let text = match &**e {
             Expr::Const(v) => return literal(*v),
-            Expr::Acc(_) => return "acc".into(),
+            Expr::Acc(_) => return self.acc.clone(),
             Expr::Index(at, _) => format!("({ty})({at})"),
             Expr::Load { buf, at, .. } => format!("in{buf}[{at}]"),
             Expr::Cast(to, a) => {
@@ -287,7 +320,7 @@ mod tests {
     fn source(g: &Graph, target: NodeId) -> String {
         let s = schedule(g, &[target], true).unwrap();
         let slot = |n: NodeId| n.0 as usize;
-        c_source(&s.kernels.iter().map(|k| lower(g, k, "k0", slot(k.root), &slot)).collect::<Vec<_>>(), true)
+        c_source(&s.kernels.iter().map(|k| lower(g, k, "k0", slot(k.root), &slot)).collect::<Vec<_>>(), false)
     }
 
     #[test]
@@ -309,6 +342,17 @@ mod tests {
         }
         // Only the helpers a kernel uses are printed, and a layer uses none.
         assert!(!c.contains("static inline"), "{c}");
+    }
+
+    #[test]
+    fn the_output_is_a_restrict_argument() {
+        // clang ignores `restrict` on local variables, and then cannot use vectors: 20 times slower.
+        let mut g = Graph::new();
+        let x = g.buffer(&[4], DType::F32).unwrap();
+        let y = g.binary(BinaryOp::Add, x, x).unwrap();
+        let c = source(&g, y);
+        assert!(c.contains("static int32_t k0_body(float *restrict out, const float *in1) {"), "{c}");
+        assert!(c.contains("return k0_body(b[1], b[0]);"), "{c}");
     }
 
     #[test]
