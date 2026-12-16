@@ -211,7 +211,7 @@ def _plan(targets):
             if node.array is not None and node not in through:
                 return ()
             if node.op == "Grad":
-                return (node.arg.loss, *node.arg.wrt)
+                return (node.arg.loss, *node.arg.wrt, *node.arg.keep)
             return node.src
 
         order = _in_order(targets, inputs)
@@ -224,9 +224,9 @@ def _plan(targets):
                 through |= found.through
 
 
-def build(targets):
+def build(targets, plan=None):
     """The core graph for these nodes. Returns it, each target's number, and an array for each input."""
-    order, ready, _ = _plan(targets)
+    order, ready, _ = plan or _plan(targets)
     g, ids, arrays = Graph(), {}, {}
     for node in order:
         if node in ready:
@@ -261,10 +261,11 @@ def realise(targets):
             wanted += t.arg.waiting()
     if not wanted:
         return
-    for found in _plan(wanted)[2]:
+    plan = _plan(wanted)
+    for found in plan[2]:  # The plan already covers these, because the gradients need them.
         wanted += [n for n in (found.loss, *found.keep) if n.array is None]
     wanted = list(dict.fromkeys(wanted))
-    for node, array in zip(wanted, run_graph(*build(wanted))):
+    for node, array in zip(wanted, run_graph(*build(wanted, plan))):
         node.store(array)
 
 

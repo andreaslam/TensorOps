@@ -26,7 +26,7 @@ def _as_f32(values) -> np.ndarray:
     given = np.asarray(values)  # Raises ValueError if the rows of a list have different lengths.
     if given.dtype.kind not in "fiub":
         raise TypeError(f"Tensor: cannot hold values of type {given.dtype}")
-    out = given.astype(np.float32)
+    out = given.astype(np.float32, copy=False)
     if given.dtype.kind in "iu" and given.dtype.itemsize > 2 and not np.array_equal(out, given):
         raise ValueError("Tensor: f32 cannot hold these whole numbers exactly; keep them below 2**24")
     return out
