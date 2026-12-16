@@ -35,7 +35,7 @@ class ShapeError(ValueError, AssertionError):
 
 
 class Node:
-    """One step. `op` is a primitive of the core, or Data, Const, Grad or Freed."""
+    """One step. `op` is a primitive of the core, or Data, Const or Grad."""
 
     __slots__ = ("op", "src", "arg", "shape", "dtype", "array", "depth", "__weakref__")
 
@@ -65,11 +65,6 @@ class Gradients:
         self.through = set()
         useful = set(self.wrt)
         for node in _in_order([loss], lambda n: n.src):
-            if node.op == "Freed":
-                raise RuntimeError(
-                    "this loss was already used by an optimiser step, so its graph is gone; "
-                    "call forward() or build the loss again before backward()"
-                )
             if not useful.isdisjoint(node.src):
                 useful.add(node)
                 self.through.add(node)
@@ -84,13 +79,6 @@ class Gradients:
 
     def waiting(self):
         return [n for n in (ref() for ref in self._nodes) if n is not None and n.array is None]
-
-    def free(self):
-        """Forgets how the loss was computed, keeping its value. Without this, adding up the loss of
-        each step would keep every step's batch and weights in memory."""
-        for node in (self.loss, *self.keep):
-            if node.array is not None and node.src:
-                node.op, node.src, node.arg = "Freed", (), None
 
 
 def _in_order(roots, inputs):

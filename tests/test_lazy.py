@@ -198,14 +198,3 @@ def test_memory_does_not_grow():
     grown = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - peak
     assert grown < 100 * 2**20
     assert read(w)[0, 0] == 520
-
-
-def test_a_freed_loss_says_so():
-    x = data(f32(3))
-    loss = total(apply("Mul", x, x))
-    passed = Gradients(loss, [x], [])
-    realise(passed.nodes())
-    passed.free()
-    assert read(loss) == 9 and loss.src == ()
-    with pytest.raises(RuntimeError, match="forward"):
-        Gradients(apply("Add", loss, loss), [x], [])
