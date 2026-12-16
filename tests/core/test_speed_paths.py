@@ -1,6 +1,7 @@
 """Everything that exists only for speed must still give the right answers."""
 
 import os
+import re
 import subprocess
 import sys
 import textwrap
@@ -73,8 +74,11 @@ def test_nan_wins_a_maximum_from_anywhere(device):
     assert np.isnan(run(lambda g, x: g.op("ReduceMax", [x], [1]), x, device=device)).all()
 
 
-def in_new_process(code, **env):
-    """Runs Python code on its own, because the number of threads is read once per process."""
+def in_new_process(code, errors=False, **env):
+    """Runs Python code on its own, because some settings are read once per process.
+
+    Returns what it prints, or what it prints to stderr.
+    """
     folder = str(Path(__file__).parent)
     start = f"import sys; sys.path.insert(0, {folder!r})\nimport numpy as np\nfrom helpers import *\n"
     done = subprocess.run(
@@ -85,7 +89,7 @@ def in_new_process(code, **env):
         timeout=60,
     )
     assert done.returncode == 0, done.stderr
-    return done.stdout
+    return done.stderr if errors else done.stdout
 
 
 # Large enough to be shared between threads.
@@ -137,3 +141,19 @@ def test_a_forked_child_can_run_programs():
     assert os.waitpid(child, 0)[1] == 0
     """
     in_new_process(BIG_LAYER + textwrap.dedent(code))
+
+
+def test_debug_output_shows_speed_and_blocks():
+    code = """
+    x = np.ones((1024, 784), np.float32)
+    w = np.ones((784, 256), np.float32)
+    run(matmul, x, w, device="cpu")
+    """
+    plain = in_new_process(code, TENSOROPS_DEBUG="1", TENSOROPS_THREADS="3", errors=True)
+    # One multiply and one add for each of 1024 x 784 x 256.
+    line = re.search(r"k0: .*, ([\d.]+) ms, ([\d.]+) GFLOP/s, ([\d.]+) GB/s", plain)
+    ms, flops, _ = map(float, line.groups())
+    assert flops == pytest.approx(2 * 1024 * 784 * 256 / 1e6 / ms, rel=0.1)
+    assert "block" not in plain
+    detailed = in_new_process(code, TENSOROPS_DEBUG="2", TENSOROPS_THREADS="3", errors=True)
+    assert "k0: block 4x16, lanes 1, threads 3" in detailed

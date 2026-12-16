@@ -137,12 +137,24 @@ pub struct LoopNest {
 }
 
 impl LoopNest {
-    /// Roughly how many operations this takes.
+    /// Roughly how many operations this takes, counting everything that is computed or read.
     pub fn work(&self) -> usize {
+        self.count(&|value| expressions([value]).len(), 0)
+    }
+
+    /// How many additions and multiplications this takes. Each step of a reduce is one.
+    pub fn flops(&self) -> usize {
+        let arithmetic = |e: &&ExprRef| matches!(***e, Expr::Binary(BinaryOp::Add | BinaryOp::Mul, ..));
+        self.count(&|value| expressions([value]).into_iter().filter(arithmetic).count(), 1)
+    }
+
+    /// Adds up `once` for every time a value is computed, plus `step` for each step of the reduce.
+    fn count(&self, once: &dyn Fn(&ExprRef) -> usize, step: usize) -> usize {
         let turns = |loops: &[LoopVar]| loops.iter().fold(1, |n: usize, l| n.saturating_mul(l.size));
-        let once = |value: &ExprRef| expressions([value]).len();
         let reduce = self.reduce.iter().flat_map(|r| &r.passes).map(|pass| {
-            turns(&pass.loops).saturating_mul(turns(pass.lanes.as_slice())).saturating_mul(once(&pass.value))
+            turns(&pass.loops)
+                .saturating_mul(turns(pass.lanes.as_slice()))
+                .saturating_mul(once(&pass.value) + step)
         });
         let each = reduce.fold(once(&self.value), usize::saturating_add);
         turns(&self.loops).saturating_mul(turns(&self.block)).saturating_mul(each)

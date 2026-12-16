@@ -6,10 +6,11 @@ and checks the answer against NumPy. Run it with:
     .venv/bin/python examples/core_demo.py
 """
 
+import statistics
 import time
 
 import numpy as np
-from tensorops_core import Graph
+from tensorops_core import Array, Graph
 
 BATCH, INPUTS, OUTPUTS = 1024, 784, 256
 
@@ -45,19 +46,24 @@ def main():
 
     rng = np.random.default_rng(0)
     x, w, b = (rng.normal(size=g.shape(n)).astype(np.float32) for n in buffers)
-    inputs = {node: array.tobytes() for node, array in zip(buffers, (x, w, b))}
     t = x @ w + b
     expected = np.where(t > 0, t, t * 0.01)
 
     print(g.source([y]))
+    arrays = {node: Array(list(a.shape), "f32") for node, a in zip(buffers, (x, w, b))}
+    for array, values in zip(arrays.values(), (x, w, b)):
+        array.write(values)
     for fuse in (True, False):
-        g.run([y], inputs, device="cpu", fuse=fuse)  # Compiles, so that the timing below does not.
-        start = time.perf_counter()
-        (out,), _ = g.run([y], inputs, device="cpu", fuse=fuse)
-        ms = (time.perf_counter() - start) * 1000
-        error = np.abs(np.frombuffer(out, np.float32).reshape(expected.shape) - expected).max()
+        g.run_arrays([y], arrays, fuse=fuse)  # Compiles, so that the timing below does not.
+        times = []
+        for _ in range(50):
+            start = time.perf_counter()
+            (out,) = g.run_arrays([y], arrays, fuse=fuse)
+            times.append((time.perf_counter() - start) * 1000)
+        ms = statistics.median(times)
+        error = np.abs(np.frombuffer(out.read(), np.float32).reshape(expected.shape) - expected).max()
         name = "fused" if fuse else "not fused"
-        print(f"{name:>9}: {g.kernel_count([y], fuse=fuse)} kernel(s), {ms:.0f} ms, largest error {error:.1e}")
+        print(f"{name:>9}: {g.kernel_count([y], fuse=fuse)} kernel(s), {ms:.2f} ms, largest error {error:.1e}")
 
 
 if __name__ == "__main__":

@@ -19,7 +19,8 @@ const COMPILE_STACK: usize = 1 << 30;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Options {
     pub fuse: bool,
-    /// 1 prints a line per kernel with its time, and 3 also prints the generated source.
+    /// 1 prints the time and speed of each kernel. 2 also prints how its loops were split, and 3 the
+    /// generated source.
     pub debug: u8,
 }
 
@@ -54,7 +55,17 @@ pub(crate) struct Target {
 /// One call to the device, and what to print about it when debugging.
 struct Step<E> {
     executable: E,
-    description: String,
+    about: About,
+}
+
+#[derive(Default)]
+struct About {
+    name: String,
+    flops: usize,
+    /// The size of every buffer it reads or writes.
+    bytes: usize,
+    /// How each of its nests runs.
+    splits: Vec<String>,
 }
 
 pub struct Program<D: Device> {
@@ -159,8 +170,13 @@ impl<D: Device> Program<D> {
                 (nest.reduce.iter().flat_map(|r| &r.passes)).flat_map(|p| &p.loops).map(|l| l.size).collect();
             let description =
                 format!("{}: output {shape:?}, reduce {reduce:?}, {} buffers", nest.name, nest.bufs.len());
+            let bytes = nest.bufs.iter().map(|b| slots[b.slot].bytes()).sum();
+            let mut about = About { name: description, flops: nest.flops(), bytes, splits: vec![] };
             let optimised = dev.optimise(nest);
-            parts.push((optimised.len(), description));
+            if opts.debug >= 2 {
+                about.splits = optimised.iter().map(|n| format!("{}: {}", n.name, dev.describe(n))).collect();
+            }
+            parts.push((optimised.len(), about));
             nests.extend(optimised);
         }
         let source = dev.source(&nests);
@@ -170,13 +186,13 @@ impl<D: Device> Program<D> {
         let kernels = parts.len();
         if opts.debug == 0 && kernels > 0 {
             // Only timing each kernel needs a separate call for each.
-            parts = vec![(nests.len(), String::new())];
+            parts = vec![(nests.len(), About::default())];
         }
         let mut left = &nests[..];
         let mut steps = vec![];
-        for (count, description) in parts {
+        for (count, about) in parts {
             let (now, later) = left.split_at(count);
-            steps.push(Step { executable: dev.compile(now)?, description });
+            steps.push(Step { executable: dev.compile(now)?, about });
             left = later;
         }
         Ok(Program {
@@ -225,7 +241,14 @@ impl<D: Device> Program<D> {
             let start = Instant::now();
             dev.run(&step.executable, buffers)?;
             if self.debug >= 1 {
-                eprintln!("{}, {:.3} ms", step.description, start.elapsed().as_secs_f64() * 1e3);
+                let About { name, flops, bytes, splits } = &step.about;
+                let seconds = start.elapsed().as_secs_f64();
+                let speed = |n: usize| n as f64 / 1e9 / seconds;
+                let (flops, bytes) = (speed(*flops), speed(*bytes));
+                eprintln!("{name}, {:.3} ms, {flops:.1} GFLOP/s, {bytes:.1} GB/s", seconds * 1e3);
+                for split in splits {
+                    eprintln!("    {split}");
+                }
             }
         }
         Ok(())

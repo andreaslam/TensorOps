@@ -1,8 +1,9 @@
 //! Example graphs shared by the tests. Not part of the public API.
 
+use crate::autograd::grad;
 use crate::dtype::{DType, Scalar};
 use crate::error::{Error, Result};
-use crate::graph::{BinaryOp, Graph, Node, NodeId, ReduceOp, UnaryOp};
+use crate::graph::{BinaryOp, Graph, Node, NodeId, Op, ReduceOp, UnaryOp};
 use crate::interp::HostTensor;
 use std::collections::HashMap;
 
@@ -300,31 +301,86 @@ const EXACT: f64 = (1 << 24) as f64;
 /// with fewer roundings, cannot change the answer. Axes can have size 0, and can be long enough to
 /// fill a block with some left over.
 pub fn random_whole_number_graph(rng: &mut Rng) -> (Graph, Vec<NodeId>, HashMap<u32, HostTensor>) {
+    let (g, pool, inputs) = whole_numbers(rng, 8, true);
+    let targets = (0..rng.next(3) + 1).map(|_| pool[pool.len() - 1 - rng.next(4)].0).collect();
+    (g, targets, inputs)
+}
+
+/// The sum of a random program on whole numbers, and its gradient for every input.
+pub fn random_gradient_graph(rng: &mut Rng) -> (Graph, Vec<NodeId>, HashMap<u32, HostTensor>) {
+    loop {
+        // Without any maximum, because its gradient divides by the number of ties.
+        let (mut g, pool, inputs) = whole_numbers(rng, 2, false);
+        let last = pool.last().expect("there are always inputs").0;
+        let axes: Vec<usize> = (0..g.node(last).shape.len()).collect();
+        let loss = g.reduce(ReduceOp::Sum, last, &axes).expect("f32 can be summed");
+        let loss = g.reshape(loss, &[]).expect("one element");
+        let wrt: Vec<NodeId> = pool[..3].iter().map(|(id, _)| *id).collect();
+        let mut targets = vec![loss];
+        targets.extend(grad(&mut g, loss, &wrt).expect("every op here has a gradient"));
+        // Gradients can be much larger than the values they come from.
+        if largest_values(&g, &targets, 2.0).into_iter().all(|v| v < EXACT) {
+            return (g, targets, inputs);
+        }
+    }
+}
+
+/// The largest magnitude that each node the targets need could have, given that of the inputs.
+fn largest_values(g: &Graph, targets: &[NodeId], input: f64) -> Vec<f64> {
+    let mut largest: HashMap<NodeId, f64> = HashMap::new();
+    for id in g.topo(targets) {
+        let n = g.node(id);
+        let of = |i: usize| largest[&n.src[i]];
+        let value = match &n.op {
+            Op::Buffer { .. } => input,
+            Op::Const(Scalar::F32(v)) => v.abs() as f64,
+            Op::Binary(BinaryOp::Add) => of(0) + of(1),
+            Op::Binary(BinaryOp::Mul) => of(0) * of(1),
+            Op::Binary(BinaryOp::Lt) => 1.0,
+            Op::Where => of(1).max(of(2)),
+            Op::Reduce(ReduceOp::Sum, axes) => {
+                let count: usize = axes.iter().map(|&a| g.node(n.src[0]).shape[a]).product();
+                of(0) * count.max(1) as f64
+            }
+            Op::Reshape | Op::Expand | Op::Permute(_) | Op::Pad(_) | Op::Shrink(_) => of(0),
+            op => panic!("{op:?} is not expected here"),
+        };
+        largest.insert(id, value);
+    }
+    largest.into_values().collect()
+}
+
+/// Nodes, each with the largest magnitude it can have. The first three are the inputs.
+type Pool = Vec<(NodeId, f64)>;
+
+/// Random ops on three inputs that hold whole numbers from `-input` to `input`.
+fn whole_numbers(rng: &mut Rng, input: usize, max: bool) -> (Graph, Pool, HashMap<u32, HostTensor>) {
     let mut g = Graph::new();
     // All shapes are made from a few sizes, so that many of them fit together.
     let empty = rng.next(12) == 0;
-    let sizes: Vec<usize> = (0..3)
-        .map(|i| if empty && i == 0 { 0 } else { [1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 20][rng.next(11)] })
-        .collect();
+    let mut size = |i: usize| match i {
+        0 if empty => 0,
+        _ => [1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 20][rng.next(11)],
+    };
+    let sizes = [size(0), size(1), size(2)];
     let mut inputs = HashMap::new();
-    // Each node with the largest magnitude it can have.
-    let mut pool: Vec<(NodeId, f64)> = vec![];
+    let mut pool: Pool = vec![];
     for slot in 0..3 {
-        let shape: Vec<usize> =
-            (0..rng.next(2) + 1 + (slot == 0) as usize).map(|_| sizes[rng.next(3)]).collect();
-        let data = (0..shape.iter().product()).map(|_| Scalar::F32(rng.next(17) as f32 - 8.0)).collect();
-        pool.push((g.buffer(&shape, DType::F32).expect("small shapes are valid"), 8.0));
+        let rank = rng.next(2) + 1 + (slot == 0) as usize;
+        let shape: Vec<usize> = (0..rank).map(|_| sizes[rng.next(3)]).collect();
+        let mut value = || Scalar::F32(rng.next(2 * input + 1) as f32 - input as f32);
+        let data = (0..shape.iter().product()).map(|_| value()).collect();
+        pool.push((g.buffer(&shape, DType::F32).expect("small shapes are valid"), input as f64));
         inputs.insert(slot, HostTensor { dtype: DType::F32, shape, data });
     }
     let wanted = pool.len() + rng.next(10) + 3;
     while pool.len() < wanted {
         let picked = pool[pool.len() - 1 - rng.next(pool.len().min(4))];
-        let new = whole_number_op(&mut g, rng, &pool, picked).expect("only valid graphs are made");
+        let new = whole_number_op(&mut g, rng, &pool, picked, max).expect("only valid graphs are made");
         let small = |id| g.node(id).shape.iter().product::<usize>() <= 3 * MAX_ELEMENTS;
         pool.extend(new.filter(|&(id, largest)| largest < EXACT && small(id)));
     }
-    let targets = (0..rng.next(3) + 1).map(|_| pool[pool.len() - 1 - rng.next(4)].0).collect();
-    (g, targets, inputs)
+    (g, pool, inputs)
 }
 
 /// One more op on `x`, whose numbers are at most `largest`. `None` if the op picked does not fit.
@@ -333,6 +389,7 @@ fn whole_number_op(
     rng: &mut Rng,
     pool: &[(NodeId, f64)],
     (x, largest): (NodeId, f64),
+    max: bool,
 ) -> Result<Option<(NodeId, f64)>> {
     let shape = g.node(x).shape.clone();
     let rank = shape.len();
@@ -345,7 +402,7 @@ fn whole_number_op(
             match rng.next(4) {
                 0 => (g.binary(BinaryOp::Add, x, y)?, largest + other),
                 1 => (g.binary(BinaryOp::Mul, x, y)?, largest * other),
-                2 => (g.binary(BinaryOp::Max, x, y)?, largest.max(other)),
+                2 if max => (g.binary(BinaryOp::Max, x, y)?, largest.max(other)),
                 _ => {
                     let less = g.binary(BinaryOp::Lt, x, y)?;
                     (g.where_(less, y, x)?, largest.max(other))
@@ -374,7 +431,7 @@ fn whole_number_op(
         6 | 7 => {
             let count: usize = axes.iter().map(|&a| shape[a]).product();
             // The largest of nothing is minus infinity, which is not a whole number.
-            if rng.next(3) == 0 && count > 0 {
+            if max && rng.next(3) == 0 && count > 0 {
                 (g.reduce(ReduceOp::Max, x, &axes)?, largest)
             } else {
                 (g.reduce(ReduceOp::Sum, x, &axes)?, largest * count.max(1) as f64)

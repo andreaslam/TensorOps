@@ -9,7 +9,7 @@ use tensorops_core::dtype::Scalar;
 use tensorops_core::graph::{Graph, NodeId};
 use tensorops_core::interp::{eval, HostTensor, RunResult};
 use tensorops_core::program::{Options, Program};
-use tensorops_core::testing::{random_graph, random_whole_number_graph, Rng};
+use tensorops_core::testing::{random_gradient_graph, random_graph, random_whole_number_graph, Rng};
 
 type Example = (Graph, Vec<NodeId>, HashMap<u32, HostTensor>);
 
@@ -83,10 +83,15 @@ fn normal_settings_match_on_whole_numbers() {
     check_many(random_whole_number_graph, false);
 }
 
+#[test]
+fn gradients_match_on_whole_numbers() {
+    check_many(random_gradient_graph, false);
+}
+
 fn check_many(make: fn(&mut Rng) -> Example, exact: bool) {
     let seeds =
         std::env::var("TENSOROPS_FUZZ").map_or(100, |n| n.parse().expect("TENSOROPS_FUZZ is a number"));
-    let cache_dir = std::env::temp_dir().join(format!("tensorops-random-{}-{exact}", std::process::id()));
+    let cache_dir = std::env::temp_dir().join(format!("tensorops-random-{}-{make:p}", std::process::id()));
     let config = CpuConfig {
         cache_dir: cache_dir.clone(),
         exact,

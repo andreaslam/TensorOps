@@ -26,6 +26,10 @@ pub trait Device {
     fn optimise(&self, nest: LoopNest) -> Vec<LoopNest> {
         vec![nest]
     }
+    /// How a nest will run, for people to read.
+    fn describe(&self, _nest: &LoopNest) -> String {
+        String::new()
+    }
     /// The code that `compile` would build, for people to read.
     fn source(&self, nests: &[LoopNest]) -> String;
     fn compile(&self, nests: &[LoopNest]) -> Result<Self::Executable>;

@@ -272,6 +272,14 @@ impl Device for CpuDevice {
         parts.map(|part| if part.work() >= share_above { share(part, threads) } else { part }).collect()
     }
 
+    fn describe(&self, nest: &LoopNest) -> String {
+        let block: Vec<String> = nest.block.iter().map(|l| l.size.to_string()).collect();
+        let block = if block.is_empty() { "1".into() } else { block.join("x") };
+        let mut lanes = nest.reduce.iter().flat_map(|r| &r.passes).filter_map(|p| p.lanes.as_ref());
+        let threads = if nest.work() >= self.config.share_above { self.config.threads } else { 1 };
+        format!("block {block}, lanes {}, threads {threads}", lanes.next().map_or(1, |l| l.size))
+    }
+
     fn source(&self, nests: &[LoopNest]) -> String {
         c_source(nests, self.config.exact)
     }
