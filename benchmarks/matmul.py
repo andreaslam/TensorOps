@@ -6,7 +6,7 @@
 import time
 
 import numpy as np
-from mnist_step import Ops
+from mnist_step import Ops, on_device
 from tensorops_core import Graph
 
 
@@ -39,8 +39,8 @@ def main():
         a, b = g.buffer(list(shape_a), "f32"), g.buffer(list(shape_b), "f32")
         x, y = (rng.uniform(-1, 1, s).astype(np.float32) for s in (shape_a, shape_b))
         product = Ops(g).matmul(transposed(g, a) if turn_a else a, transposed(g, b) if turn_b else b)
-        data = {a: x.tobytes(), b: y.tobytes()}
-        ours = fastest(lambda: g.run([product], data, device="cpu"))
+        arrays = {a: on_device(x), b: on_device(y)}
+        ours = fastest(lambda: g.run_arrays([product], arrays))
         left, right = x.T if turn_a else x, y.T if turn_b else y
         numpy = fastest(lambda: left @ right)
         work = 2 * left.shape[0] * left.shape[1] * right.shape[1] / 1e6

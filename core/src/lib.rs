@@ -7,6 +7,7 @@ pub mod autograd;
 pub mod codegen;
 pub mod device;
 pub mod dtype;
+pub mod engine;
 pub mod error;
 pub mod graph;
 pub mod index;

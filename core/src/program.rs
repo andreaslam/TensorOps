@@ -31,17 +31,24 @@ impl Options {
     }
 }
 
-struct Slot {
-    dtype: DType,
-    shape: Vec<usize>,
+pub(crate) struct Slot {
+    pub dtype: DType,
+    pub shape: Vec<usize>,
     /// The caller's buffer to fill it from. Other slots are written by kernels.
-    input: Option<u32>,
+    pub input: Option<u32>,
 }
 
 impl Slot {
-    fn bytes(&self) -> usize {
+    pub fn bytes(&self) -> usize {
         self.shape.iter().product::<usize>() * self.dtype.size()
     }
+}
+
+pub(crate) struct Target {
+    /// Where its value ends up.
+    pub slot: usize,
+    /// The caller's buffer that it assigns to, if it is an assign.
+    pub assigned: Option<u32>,
 }
 
 /// One call to the device, and what to print about it when debugging.
@@ -55,13 +62,12 @@ pub struct Program<D: Device> {
     source: String,
     kernels: usize,
     /// Every buffer the kernels touch, indexed by `NestBuf::slot`.
-    slots: Vec<Slot>,
+    pub(crate) slots: Vec<Slot>,
     /// Every buffer of the caller's that the graph mentions, whether or not a kernel reads it.
-    expected: Vec<(u32, DType, Vec<usize>)>,
-    /// The slot of each target.
-    outputs: Vec<usize>,
+    pub(crate) expected: Vec<(u32, DType, Vec<usize>)>,
+    pub(crate) outputs: Vec<Target>,
     /// The caller's buffers to overwrite, and the slots holding their new values.
-    assigns: Vec<(u32, usize)>,
+    pub(crate) assigns: Vec<(u32, usize)>,
     debug: u8,
 }
 
@@ -108,6 +114,14 @@ impl<D: Device> Program<D> {
             }
         }
         let first_target = wanted.len();
+        let assigned = |&id: &NodeId| match g.node(id).op {
+            Op::Assign => match g.node(g.node(id).src[0]).op {
+                Op::Buffer { slot } => Some(slot),
+                _ => None,
+            },
+            _ => None,
+        };
+        let assigned: Vec<Option<u32>> = targets.iter().map(assigned).collect();
         wanted.extend(targets);
         let wanted = simplify(g, &wanted)?;
         let Schedule { kernels, outputs, assigns } = schedule(g, &wanted, opts.fuse)?;
@@ -171,7 +185,9 @@ impl<D: Device> Program<D> {
             kernels,
             slots,
             expected,
-            outputs: outputs[first_target..].iter().map(|id| written[id]).collect(),
+            outputs: (outputs[first_target..].iter().zip(assigned))
+                .map(|(id, assigned)| Target { slot: written[id], assigned })
+                .collect(),
             assigns: assigns.iter().map(|(slot, id)| (*slot, written[id])).collect(),
             debug: opts.debug,
         })
@@ -191,22 +207,28 @@ impl<D: Device> Program<D> {
                 dev.write(buffer, &inputs[&input].to_bytes())?;
             }
         }
-        for step in &self.steps {
-            let start = Instant::now();
-            dev.run(&step.executable, &memory.buffers)?;
-            if self.debug >= 1 {
-                eprintln!("{}, {:.3} ms", step.description, start.elapsed().as_secs_f64() * 1e3);
-            }
-        }
+        self.execute(dev, &memory.buffers)?;
         let fetch = |&i: &usize| {
             let slot = &self.slots[i];
             let mut bytes = vec![0; slot.bytes()];
             dev.read(memory.buffers[i], &mut bytes)?;
             HostTensor::from_bytes(slot.dtype, &slot.shape, &bytes)
         };
-        let outputs = self.outputs.iter().map(fetch).collect::<Result<_>>()?;
+        let outputs = self.outputs.iter().map(|t| fetch(&t.slot)).collect::<Result<_>>()?;
         let assigns = self.assigns.iter().map(|(slot, i)| Ok((*slot, fetch(i)?))).collect::<Result<_>>()?;
         Ok(RunResult { outputs, assigns })
+    }
+
+    /// Runs every kernel. `buffers` is indexed by slot.
+    pub(crate) fn execute(&self, dev: &D, buffers: &[BufferId]) -> Result<()> {
+        for step in &self.steps {
+            let start = Instant::now();
+            dev.run(&step.executable, buffers)?;
+            if self.debug >= 1 {
+                eprintln!("{}, {:.3} ms", step.description, start.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        Ok(())
     }
 
     pub fn kernel_count(&self) -> usize {

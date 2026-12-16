@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass
 
 import numpy as np
-from tensorops_core import Graph
+from tensorops_core import Array, Graph
 
 BATCH = 1024
 SIZES = [784, 256, 256, 256, 10]
@@ -130,18 +130,25 @@ def corrections(step, t):
     }
 
 
+def on_device(values):
+    array = Array(list(values.shape), "f32")
+    array.write(values)
+    return array
+
+
 def train(steps):
-    """Yields the loss and the seconds taken by each step."""
+    """Yields the loss and the seconds taken by each step, from loading the batch to reading the loss."""
     step = build_step()
-    data = {n: a.tobytes() for n, a in starting_data(step).items()}
+    data = {**starting_data(step), **corrections(step, 1)}
+    arrays = {n: on_device(values) for n, values in data.items()}
     for t in range(1, steps + 1):
         start = time.perf_counter()
         step = build_step()  # As a Python Tensor library would.
-        data.update({n: a.tobytes() for n, a in corrections(step, t).items()})
-        (loss, *_), assigned = step.graph.run(step.targets, data, device="cpu")
-        data.update(assigned)
-        loss = np.frombuffer(loss, np.float32)[0]
-        yield float(loss), time.perf_counter() - start
+        for n, values in {step.x: data[step.x], step.y: data[step.y], **corrections(step, t)}.items():
+            arrays[n].write(values)
+        loss, *_ = step.graph.run_arrays(step.targets, arrays)
+        loss = float(np.frombuffer(loss.read(), np.float32)[0])
+        yield loss, time.perf_counter() - start
 
 
 def main():

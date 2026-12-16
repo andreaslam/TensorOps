@@ -5,14 +5,17 @@
 use crate::autograd;
 use crate::device::cpu::{CpuConfig, CpuDevice};
 use crate::dtype::{DType, Scalar};
+use crate::engine::{Array, Engine};
 use crate::error::{guard, Error, Result};
-use crate::graph::{BinaryOp, Graph, NodeId, Op, ReduceOp, UnaryOp};
+use crate::graph::{BinaryOp, Graph, Node, NodeId, Op, ReduceOp, UnaryOp};
 use crate::interp::{self, HostTensor, RunResult};
 use crate::program::{Options, Program};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::ffi;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use std::collections::HashMap;
+use std::ffi::CStr;
 use std::sync::OnceLock;
 
 impl From<Error> for PyErr {
@@ -34,10 +37,115 @@ struct PyGraph {
 
 type Outputs<'py> = (Vec<Bound<'py, PyBytes>>, HashMap<u32, Bound<'py, PyBytes>>);
 
-/// The one CPU device of this process.
+/// Everything that runs on the CPU in this process goes through one engine.
+fn engine() -> &'static Engine<CpuDevice> {
+    static ENGINE: OnceLock<Engine<CpuDevice>> = OnceLock::new();
+    ENGINE.get_or_init(|| Engine::new(CpuDevice::new(CpuConfig::from_env())))
+}
+
 fn cpu() -> &'static CpuDevice {
-    static CPU: OnceLock<CpuDevice> = OnceLock::new();
-    CPU.get_or_init(|| CpuDevice::new(CpuConfig::from_env()))
+    engine().device()
+}
+
+/// A tensor that stays on the CPU device between runs.
+#[pyclass(name = "Array", frozen)]
+#[derive(Clone)]
+struct PyArray {
+    array: Array<CpuDevice>,
+}
+
+#[pymethods]
+impl PyArray {
+    /// Filled with zeros.
+    #[new]
+    fn new(shape: Vec<usize>, dtype: &str) -> PyResult<PyArray> {
+        let array = guard(|| Array::new(engine().device(), &shape, DType::parse(dtype)?))?;
+        Ok(PyArray { array })
+    }
+
+    /// Copies in a NumPy array of the same type, or raw bytes.
+    fn write(&self, data: &Bound<'_, PyAny>) -> PyResult<()> {
+        let view = View::new(data, self.array.dtype)?;
+        Ok(guard(|| self.array.write(view.bytes()))?)
+    }
+
+    fn read<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        PyBytes::new_with(py, self.array.bytes(), |out| Ok(guard(|| self.array.read(out))?))
+    }
+
+    #[getter]
+    fn shape(&self) -> Vec<usize> {
+        self.array.shape.clone()
+    }
+
+    #[getter]
+    fn dtype(&self) -> &'static str {
+        self.array.dtype.name()
+    }
+}
+
+/// A look at the memory of another Python object, without copying it.
+struct View<'py> {
+    raw: ffi::Py_buffer,
+    _py: Python<'py>,
+}
+
+impl<'py> View<'py> {
+    /// `data` must hold elements of this type one after another, or plain bytes.
+    fn new(data: &Bound<'py, PyAny>, dtype: DType) -> PyResult<View<'py>> {
+        let mut raw = ffi::Py_buffer::new();
+        // Safety: both pointers are valid, and `drop` releases what this fills in.
+        let code = unsafe {
+            ffi::PyObject_GetBuffer(data.as_ptr(), &mut raw, ffi::PyBUF_C_CONTIGUOUS | ffi::PyBUF_FORMAT)
+        };
+        if code != 0 {
+            let e = PyErr::fetch(data.py());
+            return Err(PyValueError::new_err(format!("cannot read the data as one buffer: {e}")));
+        }
+        let view = View { raw, _py: data.py() };
+        // Safety: the format is either missing or a C string that lives as long as the view.
+        let format = match view.raw.format.is_null() {
+            true => "B".into(),
+            false => unsafe { CStr::from_ptr(view.raw.format) }.to_string_lossy().into_owned(),
+        };
+        // The same letter can mean different sizes, so check that too.
+        let letters = match dtype {
+            DType::F32 => "f",
+            DType::I32 | DType::I64 => "ilq",
+            DType::U32 => "IL",
+            DType::Bool => "?",
+        };
+        let native = format.trim_start_matches(if cfg!(target_endian = "little") {
+            ['@', '=', '<']
+        } else {
+            ['@', '=', '>']
+        });
+        let same =
+            native.len() == 1 && letters.contains(native) && view.raw.itemsize as usize == dtype.size();
+        if native != "B" && !same {
+            return Err(PyValueError::new_err(format!(
+                "the array is {}, but the data has {}-byte elements of format {format:?}",
+                dtype.name(),
+                view.raw.itemsize
+            )));
+        }
+        Ok(view)
+    }
+
+    fn bytes(&self) -> &[u8] {
+        if self.raw.len == 0 {
+            return &[]; // The pointer may be null.
+        }
+        // Safety: the buffer is contiguous and stays valid until it is released.
+        unsafe { std::slice::from_raw_parts(self.raw.buf.cast(), self.raw.len as usize) }
+    }
+}
+
+impl Drop for View<'_> {
+    fn drop(&mut self) {
+        // Safety: filled in by `new`, and released only here.
+        unsafe { ffi::PyBuffer_Release(&mut self.raw) }
+    }
 }
 
 /// Reads the extra argument of an op, such as its axes.
@@ -62,20 +170,27 @@ impl PyGraph {
 
     fn compile(&mut self, targets: &[i64], fuse: bool) -> Result<Program<CpuDevice>> {
         let targets = self.ids(targets)?;
+        Program::compile(cpu(), &mut self.graph, &targets, &Self::options(fuse))
+    }
+
+    fn slot(&self, node: i64) -> Result<(u32, &Node)> {
+        let n = self.graph.node(self.id(node)?);
+        match n.op {
+            Op::Buffer { slot } => Ok((slot, n)),
+            _ => Err(Error::Invalid(format!("node {node} is not a buffer, so it cannot be given data"))),
+        }
+    }
+
+    fn options(fuse: bool) -> Options {
         let mut options = Options::from_env();
         options.fuse &= fuse;
-        Program::compile(cpu(), &mut self.graph, &targets, &options)
+        options
     }
 
     /// Input data by buffer slot.
     fn bindings(&self, inputs: &HashMap<i64, Vec<u8>>) -> Result<HashMap<u32, HostTensor>> {
         let bind = |(&node, bytes): (&i64, &Vec<u8>)| {
-            let n = self.graph.node(self.id(node)?);
-            let Op::Buffer { slot } = n.op else {
-                return Err(Error::Invalid(format!(
-                    "node {node} is not a buffer, so it cannot be given data"
-                )));
-            };
+            let (slot, n) = self.slot(node)?;
             Ok((slot, HostTensor::from_bytes(n.dtype, &n.shape, bytes)?))
         };
         inputs.iter().map(bind).collect()
@@ -244,9 +359,30 @@ impl PyGraph {
         })?;
         Ok(outputs)
     }
+
+    /// Computes the targets on the CPU, from an array for each buffer. Assigned arrays change in place,
+    /// and an assign returns the array it changed. Any other target returns a new array.
+    #[pyo3(signature = (targets, inputs, fuse = true))]
+    fn run_arrays(
+        &mut self,
+        py: Python<'_>,
+        targets: Vec<i64>,
+        inputs: HashMap<i64, PyArray>,
+        fuse: bool,
+    ) -> PyResult<Vec<PyArray>> {
+        let results = guard(|| {
+            let targets = self.ids(&targets)?;
+            let bind = |(node, array): (i64, PyArray)| Ok((self.slot(node)?.0, array.array));
+            let inputs = inputs.into_iter().map(bind).collect::<Result<_>>()?;
+            // Other Python threads can run in the meantime.
+            py.allow_threads(|| engine().run(&mut self.graph, &targets, &inputs, &Self::options(fuse)))
+        })?;
+        Ok(results.into_iter().map(|array| PyArray { array }).collect())
+    }
 }
 
 #[pymodule]
 fn tensorops_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyArray>()?;
     m.add_class::<PyGraph>()
 }

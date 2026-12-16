@@ -14,6 +14,7 @@ pub trait Device {
     /// Compiled kernels, ready to run.
     type Executable;
 
+    /// New memory, filled with zeros.
     fn alloc(&self, bytes: usize) -> Result<BufferId>;
     fn free(&self, b: BufferId);
     /// `src` must be exactly the size of the buffer.
