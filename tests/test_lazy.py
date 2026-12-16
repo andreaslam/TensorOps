@@ -198,3 +198,13 @@ def test_memory_does_not_grow():
     grown = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - peak
     assert grown < 100 * 2**20
     assert read(w)[0, 0] == 520
+
+
+def test_reading_a_constant_keeps_it_a_constant(runs):
+    """If it became an input, the next program that uses it would be a different, slower one."""
+    two = const(2.0, (2,))
+    assert read(two).tolist() == [2, 2] and runs == []
+    x = data(f32(1, 2))
+    g, targets, inputs = lazy.build([apply("Mul", x, two)])
+    assert len(inputs) == 1
+    assert read(apply("Add", lazy.stored(two), x)).tolist() == [3, 4]

@@ -116,6 +116,8 @@ def data(values):
 
 def stored(node):
     """The value of a node that has run, without how it was computed."""
+    if node.op == "Const":
+        return data(read(node))
     return Node("Data", (), None, node.shape, node.dtype, node.array)
 
 
@@ -253,7 +255,7 @@ def run_graph(g, targets, arrays):
 
 def realise(targets):
     """Computes these nodes in one program and stores their values."""
-    wanted = [t for t in targets if t.array is None]
+    wanted = [t for t in targets if t.array is None and t.op != "Const"]
     for t in list(wanted):
         if t.op == "Grad":
             wanted += t.arg.waiting()
@@ -268,5 +270,8 @@ def realise(targets):
 
 def read(node):
     """The value as a NumPy array that cannot be written to."""
+    if node.op == "Const":
+        # Storing it would turn it into an input of every later program.
+        return np.broadcast_to(np.asarray(node.arg, NUMPY_TYPES[node.dtype]), node.shape)
     realise([node])
     return np.frombuffer(node.array.read(), NUMPY_TYPES[node.dtype]).reshape(node.shape)

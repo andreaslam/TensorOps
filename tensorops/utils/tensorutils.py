@@ -1,5 +1,4 @@
-import matplotlib.pyplot as plt
-import networkx as nx
+"""Plots, and pictures of operator graphs. matplotlib and networkx are only imported when one is drawn."""
 
 
 class PlotterUtil:
@@ -58,6 +57,8 @@ class PlotterUtil:
         """
         Utility function that plots the stored data within the tensorops.PlotterUtil class.
         """
+        import matplotlib.pyplot as plt
+
         for label in self.labels:
             colour = self.colours.get(label)
 
@@ -92,6 +93,9 @@ def visualise_graph(
     img_path (str): Path to save the image.
     display (bool): Whether to display the graph using matplotlib.
     """
+    import matplotlib.pyplot as plt
+    import networkx as nx
+
     G = nx.DiGraph()
     labels = {}
 

@@ -1,625 +1,438 @@
+"""Saves models as ONNX files, and loads ONNX files.
+
+ONNX is a common file format for neural networks: a list of named operators with their constants. Exporting
+walks the operators behind an output, and importing builds our operators from the list. Only a small set of
+operators is known so far. Any other raises an error with its name.
+"""
+
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
-try:
-	import onnx
-	from onnx import TensorProto, helper, numpy_helper
-except ImportError:  # pragma: no cover - guarded by _require_onnx
-	onnx = None
-	TensorProto = None
-	helper = None
-	numpy_helper = None
+import numpy as np
 
-from tensorops.model import Model
+from tensorops import lazy
+from tensorops.model import Model, _give
 from tensorops.tensor import (
-	OP,
-	Abs,
-	Add,
-	Cos,
-	Div,
-	ElementMul,
-	ExpandOP,
-	GenericLog,
-	LeakyReLU,
-	MatMul,
-	Max,
-	Min,
-	PermuteOP,
-	Pow,
-	ShapeOP,
-	Sin,
-	StopGrad,
-	Sub,
-	Sum,
-	Tanh,
-	Tensor,
-	TensorContext,
-	zeros,
+    OP,
+    Abs,
+    Add,
+    Cos,
+    Div,
+    ElementMul,
+    Exp,
+    ExpandOP,
+    GenericLog,
+    LeakyReLU,
+    MatMul,
+    Max,
+    Min,
+    PermuteOP,
+    Pow,
+    ShapeOP,
+    Sigmoid,
+    Sin,
+    Softplus,
+    StopGrad,
+    Sub,
+    Sum,
+    Tanh,
+    Tensor,
+    TensorContext,
+    zeros,
 )
 
+if TYPE_CHECKING:
+    import onnx
 
-def _require_onnx() -> None:
-	if onnx is None:
-		raise ImportError(
-			"onnx is required for import/export. Install with `pip install onnx`."
-		)
+
+def _onnx():
+    try:
+        import onnx
+    except ImportError as e:
+        raise ImportError("ONNX import and export need onnx. Install it with `pip install onnx`.") from e
+    return onnx
+
+
+# Exporting
+
+# Operators that are the same in ONNX, apart from the name.
+SAME = {
+    Add: "Add",
+    Sub: "Sub",
+    ElementMul: "Mul",
+    Div: "Div",
+    Pow: "Pow",
+    MatMul: "MatMul",
+    Tanh: "Tanh",
+    Sigmoid: "Sigmoid",
+    Softplus: "Softplus",
+    Sin: "Sin",
+    Cos: "Cos",
+    Abs: "Abs",
+    Exp: "Exp",
+    StopGrad: "Identity",
+}
+# Each with the first ONNX version that takes the axes as an input and not as an attribute.
+REDUCE = {Sum: ("ReduceSum", 13), Max: ("ReduceMax", 18), Min: ("ReduceMin", 18)}
 
 
 def _as_list(value: Any) -> list:
-	if value is None:
-		return []
-	if isinstance(value, (list, tuple)):
-		return list(value)
-	return [value]
+    return list(value) if isinstance(value, (list, tuple)) else [value]
 
 
-def _infer_shape_from_values(values: Any) -> tuple | None:
-	if values is None:
-		return None
-	if not isinstance(values, list):
-		return ()
-	if not values:
-		return (0,)
-	if isinstance(values[0], list):
-		inner = _infer_shape_from_values(values[0]) or ()
-		return (len(values),) + inner
-	return (len(values),)
+def _model_outputs(model: Model, inputs: Any | None) -> list[Tensor]:
+    if model.model_output_layer is not None:
+        return [model.model_output_layer.layer_output]
+    if getattr(model, "output_tensor", None) is not None:
+        return _as_list(model.output_tensor)
+    if inputs is not None:
+        return _as_list(model(inputs))
+    raise ValueError("export_onnx: this model has no output yet; pass `inputs`, or the outputs themselves")
 
 
-def _tensor_shape(tensor: Tensor) -> tuple | None:
-	if getattr(tensor, "shape", None) is not None:
-		return tuple(tensor.shape)
-	return _infer_shape_from_values(tensor.values)
+def _graph_inputs(model: Model | None, leaves: list[Tensor]) -> list[Tensor]:
+    if model is not None and model.model_input_layer is not None:
+        return [model.model_input_layer.layer_input_tensors]
+    if getattr(model, "input_tensor", None) is not None:
+        return _as_list(model.input_tensor)
+    candidates = [t for t in leaves if not t.weight and t.node.op != "Const"]
+    if len(candidates) > 1:
+        candidates = [t for t in candidates if len(t) > 1]
+    if len(candidates) != 1:
+        raise ValueError("export_onnx: cannot tell which tensor is the input; pass `inputs`")
+    return candidates
 
 
-def _tensor_flat_list(tensor: Tensor) -> list[float]:
-	data = tensor.tolist(shaped=False)
-	return [float(x) for x in data]
+def _one_number(t: Tensor, name: str) -> float:
+    if len(t) != 1:
+        raise NotImplementedError(f"ONNX export does not support {name} with shape {t.shape}")
+    return t.item()
 
 
-def _extract_scalar(tensor: Tensor) -> float | None:
-	data = tensor.tolist(shaped=False)
-	if not data:
-		return None
-	if len(data) != 1:
-		return None
-	return float(data[0])
+class _Exporter:
+    def __init__(self, opset: int) -> None:
+        self.opset = opset
+        self.names: dict[Tensor, str] = {}
+        self.counts: dict[str, int] = {}
+        self.nodes: list[onnx.NodeProto] = []
+        self.constants: list[onnx.TensorProto] = []
 
+    def new_name(self, prefix: str) -> str:
+        self.counts[prefix] = self.counts.get(prefix, 0) + 1
+        return f"{prefix}_{self.counts[prefix] - 1}"
 
-def _collect_graph(outputs: Sequence[Tensor]) -> tuple[list[OP], list[Tensor]]:
-	visited: set[int] = set()
-	ops: list[OP] = []
-	leaves: list[Tensor] = []
+    def constant(self, prefix: str, values) -> str:
+        name = self.new_name(prefix)
+        self.constants.append(_onnx().numpy_helper.from_array(np.ascontiguousarray(values), name))
+        return name
 
-	def visit(node: Tensor) -> None:
-		node_id = id(node)
-		if node_id in visited:
-			return
-		visited.add(node_id)
-		if isinstance(node, OP):
-			for parent in getattr(node, "parents", []) or []:
-				if isinstance(parent, Tensor):
-					visit(parent)
-			ops.append(node)
-		else:
-			leaves.append(node)
+    def name(self, t: Tensor) -> str:
+        if t not in self.names:
+            if t.is_op:
+                self.names[t] = self.new_name("val")
+            else:
+                prefix = "param" if t.weight else "const"
+                # ascontiguousarray gives every array at least one axis, so put the shape back.
+                self.names[t] = self.constant(prefix, t.values)
+                self.constants[-1].ClearField("dims")
+                self.constants[-1].dims.extend(t.shape)
+        return self.names[t]
 
-	for out in outputs:
-		visit(out)
-	return ops, leaves
+    def add(self, kind: str, inputs: list[str], out: Tensor, **attributes) -> None:
+        self.nodes.append(_onnx().helper.make_node(kind, inputs, [self.name(out)], **attributes))
 
-
-def _normalize_inputs(inputs: Any | None) -> list[Tensor] | None:
-	if inputs is None:
-		return None
-	if isinstance(inputs, Tensor):
-		return [inputs]
-	return [t for t in inputs]
-
-
-def _resolve_model_outputs(model: Model, inputs: Any | None) -> list[Tensor]:
-	if getattr(model, "model_output_layer", None) is not None:
-		output = getattr(model.model_output_layer, "layer_output", None)
-		if output is not None:
-			return _as_list(output)
-	if hasattr(model, "output_tensor"):
-		output = getattr(model, "output_tensor")
-		if output is not None:
-			return _as_list(output)
-	if inputs is not None:
-		return _as_list(model(inputs))
-	raise ValueError(
-		"Unable to determine model outputs. Provide `inputs` or pass explicit outputs."
-	)
-
-
-def _infer_inputs(
-	model: Model | None,
-	leaves: Sequence[Tensor],
-	explicit_inputs: list[Tensor] | None,
-) -> list[Tensor]:
-	if explicit_inputs is not None:
-		return explicit_inputs
-
-	if model is not None and getattr(model, "model_input_layer", None) is not None:
-		layer_inputs = getattr(model.model_input_layer, "layer_input_tensors", None)
-		if layer_inputs is not None:
-			return _as_list(layer_inputs)
-
-	if model is not None and hasattr(model, "input_tensor"):
-		input_tensor = getattr(model, "input_tensor")
-		if input_tensor is not None:
-			return _as_list(input_tensor)
-
-	candidates = [t for t in leaves if not getattr(t, "weight", False)]
-	if len(candidates) == 1:
-		return candidates
-	non_scalar = [t for t in candidates if (len(t) if t is not None else 0) > 1]
-	if len(non_scalar) == 1:
-		return non_scalar
-
-	raise ValueError(
-		"Unable to infer graph inputs. Pass `inputs` explicitly to export_onnx()."
-	)
-
-
-@dataclass
-class _NameGenerator:
-	used: dict[str, int]
-
-	def new(self, prefix: str) -> str:
-		idx = self.used.get(prefix, 0)
-		self.used[prefix] = idx + 1
-		return f"{prefix}_{idx}"
+    def op(self, op: OP) -> None:
+        x = op.parents[0]
+        if type(op) in SAME:
+            self.add(SAME[type(op)], [self.name(p) for p in op.parents], op)
+        elif type(op) in REDUCE:
+            kind, axes_are_input = REDUCE[type(op)]
+            if self.opset >= axes_are_input:
+                axes = self.constant("axes", np.array([op.axis], np.int64))
+                self.add(kind, [self.name(x), axes], op, keepdims=0)
+            else:
+                self.add(kind, [self.name(x)], op, axes=[op.axis], keepdims=0)
+        elif isinstance(op, (ShapeOP, ExpandOP)):
+            shape = self.constant("shape", np.array(op.shape, np.int64))
+            self.add("Reshape" if isinstance(op, ShapeOP) else "Expand", [self.name(x), shape], op)
+        elif isinstance(op, PermuteOP):
+            self.add("Transpose", [self.name(x)], op, perm=list(op.dims))
+        elif isinstance(op, LeakyReLU):
+            self.add("LeakyRelu", [self.name(x)], op, alpha=_one_number(op.leaky_grad, "a LeakyReLU slope"))
+        elif isinstance(op, GenericLog):
+            base, x = op.parents
+            scale = math.log(_one_number(base, "a logarithm's base"))
+            if abs(scale - 1) < 1e-6:
+                self.add("Log", [self.name(x)], op)
+            else:
+                log = self.new_name("log")
+                self.nodes.append(_onnx().helper.make_node("Log", [self.name(x)], [log]))
+                self.add("Div", [log, self.constant("log_base", np.array([scale], np.float32))], op)
+        else:
+            raise NotImplementedError(f"ONNX export does not support {type(op).__name__}")
 
 
 def export_onnx(
-	model_or_outputs: Model | Tensor | Sequence[Tensor],
-	file_path: str | None = None,
-	*,
-	inputs: Tensor | Sequence[Tensor] | None = None,
-	input_names: Sequence[str] | None = None,
-	output_names: Sequence[str] | None = None,
-	opset_version: int = 17,
-	model_name: str = "TensorOpsModel",
-) -> "onnx.ModelProto":
-	_require_onnx()
+    model_or_outputs: Model | Tensor | Sequence[Tensor],
+    file_path: str | None = None,
+    *,
+    inputs: Tensor | Sequence[Tensor] | None = None,
+    input_names: Sequence[str] | None = None,
+    output_names: Sequence[str] | None = None,
+    opset_version: int = 17,
+    model_name: str = "TensorOpsModel",
+) -> onnx.ModelProto:
+    """The ONNX form of a model, or of everything behind some tensors. Also saves it if given a path."""
+    onnx = _onnx()
+    helper = onnx.helper
+    model = model_or_outputs if isinstance(model_or_outputs, Model) else None
+    outputs = _model_outputs(model, inputs) if model else _as_list(model_or_outputs)
+    order = lazy._in_order(outputs, lambda t: t.parents if t.is_op else ())
+    if inputs is not None:
+        input_tensors = _as_list(inputs)
+    else:
+        input_tensors = _graph_inputs(model, [t for t in order if not t.is_op])
+    for what, names, tensors in [("input", input_names, input_tensors), ("output", output_names, outputs)]:
+        if names is not None and len(names) != len(tensors):
+            raise ValueError(f"export_onnx: got {len(names)} {what} names for {len(tensors)} {what}s")
 
-	model = model_or_outputs if isinstance(model_or_outputs, Model) else None
-	resolved_inputs = _normalize_inputs(inputs)
+    exporter = _Exporter(int(opset_version))
+    if output_names is not None:
+        exporter.names.update(zip(outputs, output_names))
+    for i, t in enumerate(input_tensors):
+        exporter.names[t] = input_names[i] if input_names is not None else exporter.new_name("input")
+    for t in order:
+        if t.is_op and t not in input_tensors:
+            exporter.op(t)
 
-	if model is not None:
-		outputs = _resolve_model_outputs(model, inputs)
-	else:
-		outputs = _as_list(model_or_outputs)
+    def describe(tensors):
+        kind = onnx.TensorProto.FLOAT
+        return [helper.make_tensor_value_info(exporter.name(t), kind, t.shape) for t in tensors]
 
-	ops, leaves = _collect_graph(outputs)
-	input_tensors = _infer_inputs(model, leaves, resolved_inputs)
+    graph = helper.make_graph(
+        exporter.nodes, model_name, describe(input_tensors), describe(outputs), exporter.constants
+    )
+    opset = helper.make_opsetid("", exporter.opset)
+    proto = helper.make_model(graph, opset_imports=[opset], producer_name="TensorOps")
+    # The oldest file format that fits, because other programs may not read the newest one yet.
+    proto.ir_version = helper.find_min_ir_version_for([opset])
+    if file_path is not None:
+        onnx.save(proto, file_path)
+    return proto
 
-	if input_names is not None and len(input_names) != len(input_tensors):
-		raise ValueError("input_names length must match number of inputs")
 
-	if output_names is not None and len(output_names) != len(outputs):
-		raise ValueError("output_names length must match number of outputs")
-
-	name_gen = _NameGenerator(used={})
-	name_map: dict[int, str] = {}
-
-	if output_names is not None:
-		for idx, out in enumerate(outputs):
-			name_map[id(out)] = output_names[idx]
-
-	for idx, tensor in enumerate(input_tensors):
-		name = (
-			input_names[idx]
-			if input_names is not None
-			else name_gen.new("input")
-		)
-		name_map[id(tensor)] = name
-
-	initializers: list[onnx.TensorProto] = []
-	initializer_names: set[str] = set()
-
-	def add_initializer(name: str, values: list, shape: Sequence[int], dtype) -> str:
-		if name in initializer_names:
-			return name
-		initializer_names.add(name)
-		tensor_proto = helper.make_tensor(name, dtype, list(shape), values)
-		initializers.append(tensor_proto)
-		return name
-
-	input_set = {id(t) for t in input_tensors}
-	for tensor in leaves:
-		if id(tensor) in input_set:
-			continue
-		if id(tensor) in name_map:
-			continue
-		name = name_gen.new("param" if getattr(tensor, "weight", False) else "const")
-		shape = _tensor_shape(tensor)
-		if shape is None:
-			raise ValueError("Cannot export tensor with unknown shape")
-		flat = _tensor_flat_list(tensor)
-		add_initializer(name, flat, shape, TensorProto.FLOAT)
-		name_map[id(tensor)] = name
-
-	nodes: list[onnx.NodeProto] = []
-
-	def get_name(t: Tensor) -> str:
-		if id(t) not in name_map:
-			name_map[id(t)] = name_gen.new("val")
-		return name_map[id(t)]
-
-	def add_shape_initializer(prefix: str, values: Sequence[int]) -> str:
-		name = name_gen.new(prefix)
-		add_initializer(name, [int(v) for v in values], [len(values)], TensorProto.INT64)
-		return name
-
-	def add_scalar_initializer(prefix: str, value: float) -> str:
-		name = name_gen.new(prefix)
-		add_initializer(name, [float(value)], [1], TensorProto.FLOAT)
-		return name
-
-	for op in ops:
-		out_name = get_name(op)
-		parents = getattr(op, "parents", []) or []
-		in_names = [get_name(p) for p in parents if isinstance(p, Tensor)]
-
-		if isinstance(op, Add):
-			nodes.append(helper.make_node("Add", in_names, [out_name]))
-		elif isinstance(op, Sub):
-			nodes.append(helper.make_node("Sub", in_names, [out_name]))
-		elif isinstance(op, ElementMul):
-			nodes.append(helper.make_node("Mul", in_names, [out_name]))
-		elif isinstance(op, Div):
-			nodes.append(helper.make_node("Div", in_names, [out_name]))
-		elif isinstance(op, Pow):
-			nodes.append(helper.make_node("Pow", in_names, [out_name]))
-		elif isinstance(op, MatMul):
-			nodes.append(helper.make_node("MatMul", in_names, [out_name]))
-		elif isinstance(op, Sum):
-			axis = int(op.axis)
-			if opset_version >= 13:
-				axes_name = add_shape_initializer("axes", [axis])
-				nodes.append(
-					helper.make_node("ReduceSum", [in_names[0], axes_name], [out_name], keepdims=0)
-				)
-			else:
-				nodes.append(
-					helper.make_node("ReduceSum", in_names, [out_name], axes=[axis], keepdims=0)
-				)
-		elif isinstance(op, Max):
-			axis = int(op.axis)
-			if opset_version >= 13:
-				axes_name = add_shape_initializer("axes", [axis])
-				nodes.append(
-					helper.make_node("ReduceMax", [in_names[0], axes_name], [out_name], keepdims=0)
-				)
-			else:
-				nodes.append(
-					helper.make_node("ReduceMax", in_names, [out_name], axes=[axis], keepdims=0)
-				)
-		elif isinstance(op, Min):
-			axis = int(op.axis)
-			if opset_version >= 13:
-				axes_name = add_shape_initializer("axes", [axis])
-				nodes.append(
-					helper.make_node("ReduceMin", [in_names[0], axes_name], [out_name], keepdims=0)
-				)
-			else:
-				nodes.append(
-					helper.make_node("ReduceMin", in_names, [out_name], axes=[axis], keepdims=0)
-				)
-		elif isinstance(op, ShapeOP):
-			shape_name = add_shape_initializer("shape", list(op.shape))
-			nodes.append(helper.make_node("Reshape", [in_names[0], shape_name], [out_name]))
-		elif isinstance(op, ExpandOP):
-			shape_name = add_shape_initializer("shape", list(op.shape))
-			nodes.append(helper.make_node("Expand", [in_names[0], shape_name], [out_name]))
-		elif isinstance(op, PermuteOP):
-			nodes.append(
-				helper.make_node("Transpose", [in_names[0]], [out_name], perm=list(op.dims))
-			)
-		elif isinstance(op, LeakyReLU):
-			alpha = _extract_scalar(op.leaky_grad)
-			if alpha is None:
-				raise ValueError("LeakyReLU alpha must be a scalar to export")
-			nodes.append(
-				helper.make_node("LeakyRelu", [in_names[0]], [out_name], alpha=float(alpha))
-			)
-		elif isinstance(op, Tanh):
-			nodes.append(helper.make_node("Tanh", [in_names[0]], [out_name]))
-		elif isinstance(op, Sin):
-			nodes.append(helper.make_node("Sin", [in_names[0]], [out_name]))
-		elif isinstance(op, Cos):
-			nodes.append(helper.make_node("Cos", [in_names[0]], [out_name]))
-		elif isinstance(op, Abs):
-			nodes.append(helper.make_node("Abs", [in_names[0]], [out_name]))
-		elif isinstance(op, GenericLog):
-			base = _extract_scalar(op.tensor1)
-			if base is None:
-				raise ValueError("GenericLog base must be a scalar to export")
-			if abs(base - math.e) < 1e-6:
-				nodes.append(helper.make_node("Log", [in_names[1]], [out_name]))
-			else:
-				log_name = name_gen.new("log")
-				nodes.append(helper.make_node("Log", [in_names[1]], [log_name]))
-				denom = add_scalar_initializer("log_base", math.log(base))
-				nodes.append(helper.make_node("Div", [log_name, denom], [out_name]))
-		elif isinstance(op, StopGrad):
-			nodes.append(helper.make_node("Identity", [in_names[0]], [out_name]))
-		else:
-			raise NotImplementedError(
-				f"ONNX export does not support op: {type(op).__name__}"
-			)
-
-	graph_inputs: list[onnx.ValueInfoProto] = []
-	for tensor in input_tensors:
-		name = get_name(tensor)
-		shape = _tensor_shape(tensor)
-		graph_inputs.append(helper.make_tensor_value_info(name, TensorProto.FLOAT, shape))
-
-	graph_outputs: list[onnx.ValueInfoProto] = []
-	for idx, out in enumerate(outputs):
-		name = get_name(out)
-		shape = _tensor_shape(out)
-		graph_outputs.append(helper.make_tensor_value_info(name, TensorProto.FLOAT, shape))
-
-	graph = helper.make_graph(nodes, model_name, graph_inputs, graph_outputs, initializer=initializers)
-	model_proto = helper.make_model(
-		graph, opset_imports=[helper.make_opsetid("", int(opset_version))], producer_name="TensorOps"
-	)
-
-	if file_path is not None:
-		onnx.save(model_proto, file_path)
-
-	return model_proto
+# Importing
 
 
 class ImportedOnnxModel:
-	def __init__(
-		self,
-		context,
-		inputs: list[Tensor],
-		outputs: list[Tensor],
-		input_names: list[str],
-		output_names: list[str],
-	) -> None:
-		self.context = context
-		self.inputs = inputs
-		self.outputs = outputs
-		self.input_names = input_names
-		self.output_names = output_names
+    """Call it with one input, a list of inputs, or a dictionary of them by name."""
 
-	def __call__(self, inputs: Any, *, execute: bool = True):
-		if isinstance(inputs, Mapping):
-			for name, value in inputs.items():
-				if name not in self.input_names:
-					raise ValueError(f"Unknown input name: {name}")
-				idx = self.input_names.index(name)
-				_assign_tensor_value(self.inputs[idx], value)
-		elif isinstance(inputs, (list, tuple)):
-			if len(inputs) != len(self.inputs):
-				raise ValueError("Input count does not match model inputs")
-			for tensor, value in zip(self.inputs, inputs):
-				_assign_tensor_value(tensor, value)
-		else:
-			if len(self.inputs) != 1:
-				raise ValueError("Expected a single input value")
-			_assign_tensor_value(self.inputs[0], inputs)
+    def __init__(
+        self,
+        context: TensorContext,
+        inputs: list[Tensor],
+        outputs: list[Tensor],
+        input_names: list[str],
+        output_names: list[str],
+    ) -> None:
+        self.context = context
+        self.inputs = inputs
+        self.outputs = outputs
+        self.input_names = input_names
+        self.output_names = output_names
 
-		if execute:
-			self.context.forward(recompute=True)
-
-		if len(self.outputs) == 1:
-			return self.outputs[0]
-		return self.outputs
+    def __call__(self, inputs: Any, *, execute: bool = True) -> Tensor | list[Tensor]:
+        if isinstance(inputs, Mapping):
+            unknown = set(inputs) - set(self.input_names)
+            if unknown:
+                raise ValueError(f"unknown inputs {sorted(unknown)}; the model has {self.input_names}")
+            given = [(self.inputs[self.input_names.index(name)], x) for name, x in inputs.items()]
+        else:
+            # A list is one input for a model with one input: the rows of a batch, for example.
+            several = isinstance(inputs, (list, tuple)) and len(self.inputs) != 1
+            inputs = list(inputs) if several else [inputs]
+            if len(inputs) != len(self.inputs):
+                raise ValueError(f"got {len(inputs)} inputs; the model has {self.input_names}")
+            given = list(zip(self.inputs, inputs))
+        for tensor, x in given:
+            _give(tensor, x)
+        if execute:
+            self.context.forward()
+        return self.outputs[0] if len(self.outputs) == 1 else self.outputs
 
 
-def _assign_tensor_value(target: Tensor, value: Any) -> None:
-	if isinstance(value, Tensor):
-		src = value.values if value.values is not None else value.flat
-		target.values = src
-		return
-	if hasattr(value, "tolist"):
-		value = value.tolist()
-	target.values = value
+class _Importer:
+    """Builds one ONNX node at a time. There is a method for each operator that is not in `SIMPLE`."""
+
+    SIMPLE = {
+        "Add": lambda a, b: a + b,
+        "Sub": lambda a, b: a - b,
+        "Mul": lambda a, b: a * b,
+        "Div": lambda a, b: a / b,
+        "Pow": lambda a, b: a**b,
+        "MatMul": lambda a, b: a @ b,
+        "Relu": Tensor.relu,
+        "Tanh": Tensor.tanh,
+        "Sigmoid": Tensor.sigmoid,
+        "Softplus": Tensor.softplus,
+        "Exp": Tensor.exp,
+        "Log": Tensor.log,
+        "Sin": Tensor.sin,
+        "Cos": Tensor.cos,
+        "Abs": Tensor.__abs__,
+        "Identity": lambda a: a,
+    }
+
+    def __init__(self, opset: int, constants: dict[str, np.ndarray], device) -> None:
+        self.opset = opset
+        self.constants = constants
+        self.device = device
+        self.tensors: dict[str, Tensor] = {}
+
+    def tensor(self, name: str) -> Tensor:
+        if name not in self.tensors:
+            values = self.constants[name]
+            t = Tensor(values, requires_grad=False, device=self.device)
+            t.shape = values.shape  # A single number has no axes in ONNX.
+            self.tensors[name] = t
+        return self.tensors[name]
+
+    def numbers(self, node, index: int, attribute: str) -> list[int] | None:
+        """Whole numbers that newer ONNX versions give as an input, and older ones as an attribute."""
+        if attribute in node.attributes:
+            return [int(v) for v in node.attributes[attribute]]
+        if len(node.input) <= index or not node.input[index]:
+            return None
+        if node.input[index] not in self.constants:
+            raise NotImplementedError(f"ONNX import does not support {node.op_type} with computed {attribute}")
+        return [int(v) for v in self.constants[node.input[index]].reshape(-1)]
+
+    def node(self, node) -> None:
+        if len(node.output) != 1:
+            raise NotImplementedError(f"ONNX import does not support {node.op_type} with several outputs")
+        [name] = node.output
+        if node.op_type == "Constant":
+            if "value" not in node.attributes:
+                raise NotImplementedError("ONNX import does not support Constant without a tensor value")
+            self.constants[name] = _onnx().numpy_helper.to_array(node.attributes["value"])
+        elif node.op_type in self.SIMPLE:
+            self.tensors[name] = self.SIMPLE[node.op_type](*[self.tensor(i) for i in node.input])
+        elif node.op_type in self.METHODS:
+            self.tensors[name] = self.METHODS[node.op_type](self, node, self.tensor(node.input[0]))
+        else:
+            raise NotImplementedError(f"ONNX import does not support {node.op_type}")
+
+    def gemm(self, node, a):
+        b = self.tensor(node.input[1])
+        a = a.permute((1, 0)) if node.attributes.get("transA") else a
+        b = b.permute((1, 0)) if node.attributes.get("transB") else b
+        out = a @ b
+        alpha, beta = node.attributes.get("alpha", 1.0), node.attributes.get("beta", 1.0)
+        out = out if alpha == 1 else out * alpha
+        if len(node.input) > 2 and node.input[2]:
+            c = self.tensor(node.input[2])
+            out = out + (c if beta == 1 else c * beta)
+        return out
+
+    def leaky_relu(self, node, x):
+        return x.leaky_relu(node.attributes.get("alpha", 0.01))
+
+    def softmax(self, node, x):
+        new = self.opset >= 13
+        axis = node.attributes.get("axis", -1 if new else 1)
+        if not new and axis % len(x.shape) != len(x.shape) - 1:
+            # Before version 13, it ran over all axes from this one on.
+            raise NotImplementedError("ONNX import does not support Softmax over several axes")
+        return x.softmax(axis)
+
+    def reduce(self, node, x):
+        rank = len(x.shape)
+        axes = self.numbers(node, 1, "axes")
+        if not axes:
+            axes = [] if node.attributes.get("noop_with_empty_axes") else range(rank)
+        axes = {a % rank for a in axes}
+        kept = tuple(1 if a in axes else d for a, d in enumerate(x.shape))
+        for axis in sorted(axes, reverse=True):
+            x = {"ReduceSum": Sum, "ReduceMax": Max, "ReduceMin": Min}[node.op_type](x, axis)
+        return x.reshape(kept) if node.attributes.get("keepdims", 1) else x
+
+    def transpose(self, node, x):
+        return x.permute(node.attributes.get("perm", tuple(reversed(range(len(x.shape))))))
+
+    def reshape(self, node, x):
+        shape = self.numbers(node, 1, "shape")
+        if not node.attributes.get("allowzero"):  # 0 means: the same size as before.
+            shape = [x.shape[i] if d == 0 else d for i, d in enumerate(shape)]
+        return x.reshape(shape)
+
+    def expand(self, node, x):
+        shape = np.broadcast_shapes(x.shape, tuple(self.numbers(node, 1, "shape")))
+        return x.reshape((1,) * (len(shape) - len(x.shape)) + x.shape).expand(shape)
+
+    def squeeze(self, node, x):
+        axes = self.numbers(node, 1, "axes")
+        axes = [a for a, d in enumerate(x.shape) if d == 1] if axes is None else axes
+        axes = {a % len(x.shape) for a in axes}
+        return x.reshape(tuple(d for a, d in enumerate(x.shape) if a not in axes))
+
+    def unsqueeze(self, node, x):
+        axes = self.numbers(node, 1, "axes")
+        rank = len(x.shape) + len(axes)
+        axes = {a % rank for a in axes}
+        sizes = iter(x.shape)
+        return x.reshape(tuple(1 if a in axes else next(sizes) for a in range(rank)))
+
+    METHODS = {
+        "Gemm": gemm,
+        "LeakyRelu": leaky_relu,
+        "Softmax": softmax,
+        "ReduceSum": reduce,
+        "ReduceMax": reduce,
+        "ReduceMin": reduce,
+        "Transpose": transpose,
+        "Reshape": reshape,
+        "Expand": expand,
+        "Squeeze": squeeze,
+        "Unsqueeze": unsqueeze,
+    }
+
+
+class _Node:
+    """An ONNX node with its attributes as a dictionary."""
+
+    def __init__(self, proto) -> None:
+        self.op_type, self.input, self.output = proto.op_type, list(proto.input), list(proto.output)
+        self.attributes = {a.name: _onnx().helper.get_attribute_value(a) for a in proto.attribute}
 
 
 def import_onnx(
-	model_or_path: str | "onnx.ModelProto",
-	*,
-	input_shapes: Mapping[str, Sequence[int]] | None = None,
-	device=None,
+    model_or_path: str | onnx.ModelProto,
+    *,
+    input_shapes: Mapping[str, Sequence[int]] | None = None,
+    device=None,
 ) -> ImportedOnnxModel:
-	_require_onnx()
-	input_shapes = input_shapes or {}
+    """Builds a model from an ONNX file. A size that the file leaves open becomes 1, unless `input_shapes`
+    gives a shape for that input."""
+    onnx = _onnx()
+    model = model_or_path if isinstance(model_or_path, onnx.ModelProto) else onnx.load(model_or_path)
+    graph = model.graph
+    opset = next((o.version for o in model.opset_import if o.domain in ("", "ai.onnx")), 1)
+    constants = {t.name: onnx.numpy_helper.to_array(t) for t in graph.initializer}
+    importer = _Importer(opset, constants, device)
 
-	model = onnx.load(model_or_path) if isinstance(model_or_path, str) else model_or_path
-	graph = model.graph
-
-	initializers = {init.name: numpy_helper.to_array(init) for init in graph.initializer}
-
-	with TensorContext(device=device) as context:
-		tensor_map: dict[str, Tensor] = {}
-
-		input_tensors: list[Tensor] = []
-		input_names: list[str] = []
-
-		for inp in graph.input:
-			name = inp.name
-			if name in initializers:
-				arr = initializers[name]
-				t = Tensor(arr.tolist(), requires_grad=False, device=device)
-				t.shape = tuple(arr.shape)
-				tensor_map[name] = t
-				continue
-			shape = input_shapes.get(name)
-			if shape is None:
-				dims = []
-				for dim in inp.type.tensor_type.shape.dim:
-					if dim.dim_value:
-						dims.append(int(dim.dim_value))
-					else:
-						dims.append(1)
-				shape = dims
-			t = zeros(tuple(shape), device=device)
-			tensor_map[name] = t
-			input_tensors.append(t)
-			input_names.append(name)
-
-		for name, arr in initializers.items():
-			if name in tensor_map:
-				continue
-			t = Tensor(arr.tolist(), requires_grad=False, device=device)
-			t.shape = tuple(arr.shape)
-			tensor_map[name] = t
-
-		for node in graph.node:
-			op_type = node.op_type
-			inputs = [tensor_map[name] for name in node.input if name]
-			outputs = list(node.output)
-
-			def get_attr(attr_name, default=None):
-				for attr in node.attribute:
-					if attr.name == attr_name:
-						return helper.get_attribute_value(attr)
-				return default
-
-			if op_type == "Add":
-				out = inputs[0] + inputs[1]
-			elif op_type == "Sub":
-				out = inputs[0] - inputs[1]
-			elif op_type == "Mul":
-				out = inputs[0] * inputs[1]
-			elif op_type == "Div":
-				out = inputs[0] / inputs[1]
-			elif op_type == "Pow":
-				out = inputs[0] ** inputs[1]
-			elif op_type == "MatMul":
-				out = inputs[0] @ inputs[1]
-			elif op_type == "Gemm":
-				alpha = float(get_attr("alpha", 1.0))
-				beta = float(get_attr("beta", 1.0))
-				trans_a = int(get_attr("transA", 0))
-				trans_b = int(get_attr("transB", 0))
-				a = inputs[0]
-				b = inputs[1]
-				if trans_a:
-					a = a.permute([1, 0])
-				if trans_b:
-					b = b.permute([1, 0])
-				out = a @ b
-				if abs(alpha - 1.0) > 1e-6:
-					out = out * Tensor(alpha, requires_grad=False, device=device)
-				if len(inputs) > 2:
-					c = inputs[2]
-					if abs(beta - 1.0) > 1e-6:
-						c = c * Tensor(beta, requires_grad=False, device=device)
-					out = out + c
-			elif op_type == "Relu":
-				out = inputs[0].relu()
-			elif op_type == "LeakyRelu":
-				alpha = float(get_attr("alpha", 0.01))
-				out = inputs[0].leaky_relu(alpha)
-			elif op_type == "Tanh":
-				out = inputs[0].tanh()
-			elif op_type == "Sigmoid":
-				out = inputs[0].sigmoid()
-			elif op_type == "Softmax":
-				axis = int(get_attr("axis", 1))
-				if axis < 0 and inputs[0].shape is not None:
-					axis += len(inputs[0].shape)
-				out = inputs[0].softmax(axis=axis)
-			elif op_type == "Exp":
-				out = inputs[0].exp()
-			elif op_type == "Log":
-				out = inputs[0].log()
-			elif op_type == "Abs":
-				out = Abs(inputs[0])
-			elif op_type in ("ReduceSum", "ReduceMax", "ReduceMin"):
-				axes = get_attr("axes")
-				if axes is None and len(inputs) > 1:
-					axes = _tensor_flat_list(inputs[1])
-				if axes is None:
-					axes = list(range(len(inputs[0].shape)))
-				if inputs[0].shape is None:
-					raise ValueError("Reduce ops require known shape")
-				rank = len(inputs[0].shape)
-				axes = [int(a) + rank if int(a) < 0 else int(a) for a in axes]
-				out = inputs[0]
-				for axis in sorted([int(a) for a in axes], reverse=True):
-					if op_type == "ReduceSum":
-						out = out.sum(axis=axis)
-					elif op_type == "ReduceMax":
-						out = Max(out, axis=axis)
-					else:
-						out = Min(out, axis=axis)
-			elif op_type == "Transpose":
-				perm = get_attr("perm")
-				if perm is None:
-					perm = list(range(len(inputs[0].shape) - 1, -1, -1))
-				out = inputs[0].permute(tuple(perm))
-			elif op_type == "Reshape":
-				shape_vals = _tensor_flat_list(inputs[1])
-				out = inputs[0].reshape(tuple(int(v) for v in shape_vals))
-			elif op_type == "Expand":
-				shape_vals = _tensor_flat_list(inputs[1])
-				out = inputs[0].expand(tuple(int(v) for v in shape_vals))
-			elif op_type == "Squeeze":
-				axes = get_attr("axes")
-				if axes is None and len(inputs) > 1:
-					axes = _tensor_flat_list(inputs[1])
-				if axes is None:
-					if inputs[0].shape is None:
-						raise ValueError("Squeeze requires known shape")
-					axes = [i for i, d in enumerate(inputs[0].shape) if d == 1]
-				if inputs[0].shape is None:
-					raise ValueError("Squeeze requires known shape")
-				rank = len(inputs[0].shape)
-				axes = [int(a) + rank if int(a) < 0 else int(a) for a in axes]
-				shape = list(inputs[0].shape)
-				for axis in sorted([int(a) for a in axes], reverse=True):
-					shape.pop(axis)
-				out = inputs[0].reshape(tuple(shape))
-			elif op_type == "Unsqueeze":
-				axes = get_attr("axes")
-				if axes is None and len(inputs) > 1:
-					axes = _tensor_flat_list(inputs[1])
-				if axes is None:
-					raise ValueError("Unsqueeze requires axes")
-				if inputs[0].shape is None:
-					raise ValueError("Unsqueeze requires known shape")
-				rank = len(inputs[0].shape)
-				axes = [int(a) + rank + 1 if int(a) < 0 else int(a) for a in axes]
-				shape = list(inputs[0].shape)
-				for axis in sorted([int(a) for a in axes]):
-					shape.insert(axis, 1)
-				out = inputs[0].reshape(tuple(shape))
-			elif op_type == "Identity":
-				out = inputs[0]
-			elif op_type == "Constant":
-				value = get_attr("value")
-				if value is None:
-					raise NotImplementedError("Constant without value attribute")
-				arr = numpy_helper.to_array(value)
-				out = Tensor(arr.tolist(), requires_grad=False, device=device)
-				out.shape = tuple(arr.shape)
-			else:
-				raise NotImplementedError(f"ONNX import does not support op: {op_type}")
-
-			if len(outputs) != 1:
-				raise NotImplementedError(
-					f"ONNX import only supports single-output nodes, got {len(outputs)}"
-				)
-			tensor_map[outputs[0]] = out
-
-		output_tensors: list[Tensor] = []
-		output_names: list[str] = []
-		for out in graph.output:
-			output_names.append(out.name)
-			output_tensors.append(tensor_map[out.name])
-
-	return ImportedOnnxModel(context, input_tensors, output_tensors, input_names, output_names)
+    with TensorContext(device=device) as context:
+        inputs = {}
+        for given in graph.input:
+            if given.name in constants:
+                continue
+            shape = (input_shapes or {}).get(given.name)
+            if shape is None:
+                shape = [d.dim_value or 1 for d in given.type.tensor_type.shape.dim]
+            inputs[given.name] = importer.tensors[given.name] = zeros(tuple(shape), device=device)
+        for node in graph.node:
+            importer.node(_Node(node))
+        names = [out.name for out in graph.output]
+        outputs = [importer.tensor(name) for name in names]
+    return ImportedOnnxModel(context, list(inputs.values()), outputs, list(inputs), names)
