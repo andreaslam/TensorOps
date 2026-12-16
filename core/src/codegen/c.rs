@@ -52,8 +52,12 @@ const HELPERS: [(&str, &str); 11] = [
 
 /// One C file holding a function for each kernel: `int32_t NAME(void *const *b)`. `b` is the
 /// program's list of buffers, and the result is 0 or one of the codes above.
-pub fn c_source(nests: &[LoopNest]) -> String {
-    let kernels: Vec<String> = nests.iter().map(kernel).collect();
+///
+/// With `join`, adding a product to a running sum is one instruction that rounds once. Nowhere else:
+/// two kernels may compute the same value, and both must get the same bits. A reduce is never computed
+/// twice.
+pub fn c_source(nests: &[LoopNest], join: bool) -> String {
+    let kernels: Vec<String> = nests.iter().map(|nest| kernel(nest, join)).collect();
     let mut out = String::from("#include <math.h>\n#include <stdint.h>\n");
     for (name, text) in HELPERS {
         if kernels.iter().any(|k| k.contains(&format!("{name}("))) {
@@ -92,7 +96,7 @@ fn literal(v: Scalar) -> String {
     }
 }
 
-fn kernel(nest: &LoopNest) -> String {
+fn kernel(nest: &LoopNest, join: bool) -> String {
     let mut p = Printer { text: String::new(), depth: 1, next: 0, scopes: vec![HashMap::new()] };
     for (i, buf) in nest.bufs.iter().enumerate() {
         let (ty, slot) = (c_type(buf.dtype), buf.slot);
@@ -108,11 +112,14 @@ fn kernel(nest: &LoopNest) -> String {
         p.line(&format!("{} acc = {};", c_type(dtype), literal(r.start)));
         p.open_loops(&r.loops);
         p.scopes.push(HashMap::new());
-        let x = p.value(&r.value);
-        let next = match r.op {
-            ReduceOp::Sum => format!("acc + {x}"),
-            ReduceOp::Prod => format!("acc * {x}"),
-            ReduceOp::Max => format!("max_{}(acc, {x})", dtype.name()),
+        let next = match (r.op, &*r.value) {
+            (ReduceOp::Sum, Expr::Binary(BinaryOp::Mul, a, b)) if join && dtype == DType::F32 => {
+                let (x, y) = (p.value(a), p.value(b));
+                format!("fmaf({x}, {y}, acc)")
+            }
+            (ReduceOp::Sum, _) => format!("acc + {}", p.value(&r.value)),
+            (ReduceOp::Prod, _) => format!("acc * {}", p.value(&r.value)),
+            (ReduceOp::Max, _) => format!("max_{}(acc, {})", dtype.name(), p.value(&r.value)),
         };
         p.line(&format!("acc = {next};"));
         p.scopes.pop();
@@ -280,7 +287,7 @@ mod tests {
     fn source(g: &Graph, target: NodeId) -> String {
         let s = schedule(g, &[target], true).unwrap();
         let slot = |n: NodeId| n.0 as usize;
-        c_source(&s.kernels.iter().map(|k| lower(g, k, "k0", slot(k.root), &slot)).collect::<Vec<_>>())
+        c_source(&s.kernels.iter().map(|k| lower(g, k, "k0", slot(k.root), &slot)).collect::<Vec<_>>(), true)
     }
 
     #[test]

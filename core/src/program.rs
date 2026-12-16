@@ -96,14 +96,21 @@ impl<D: Device> Program<D> {
 
     fn compile_here(dev: &D, g: &mut Graph, targets: &[NodeId], opts: &Options) -> Result<Self> {
         let mut expected = vec![];
+        // Every assign must run, even if simplifying shows that nothing needs its value. So they are
+        // asked for by name, ahead of the targets.
+        let mut wanted = vec![];
         for id in g.topo(targets) {
             let n = g.node(id);
-            if let Op::Buffer { slot } = n.op {
-                expected.push((slot, n.dtype, n.shape.clone()));
+            match n.op {
+                Op::Buffer { slot } => expected.push((slot, n.dtype, n.shape.clone())),
+                Op::Assign => wanted.push(id),
+                _ => {}
             }
         }
-        let targets = simplify(g, targets)?;
-        let Schedule { kernels, outputs, assigns } = schedule(g, &targets, opts.fuse)?;
+        let first_target = wanted.len();
+        wanted.extend(targets);
+        let wanted = simplify(g, &wanted)?;
+        let Schedule { kernels, outputs, assigns } = schedule(g, &wanted, opts.fuse)?;
 
         // One slot for each buffer that is read, then one for each kernel's output.
         let mut slots = vec![];
@@ -157,7 +164,7 @@ impl<D: Device> Program<D> {
             kernels: nests.len(),
             slots,
             expected,
-            outputs: outputs.iter().map(|id| written[id]).collect(),
+            outputs: outputs[first_target..].iter().map(|id| written[id]).collect(),
             assigns: assigns.iter().map(|(slot, id)| (*slot, written[id])).collect(),
             debug: opts.debug,
         })

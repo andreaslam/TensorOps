@@ -6,6 +6,7 @@
 
 use crate::error::{Error, Result};
 use crate::graph::{Graph, NodeId, Op};
+use crate::index::{through_movement, Idx};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The most buffers one kernel may touch, including its output. Metal allows 31.
@@ -13,6 +14,12 @@ pub const MAX_BUFFERS: usize = 30;
 
 /// Computing a shared value again is fine if it reads at most this many buffers.
 const CHEAP_BUFFERS: usize = 3;
+
+/// A kernel may write out the same value for at most this many different positions.
+const MAX_COPIES: usize = 8;
+
+/// The longest index a kernel may read a value at, counted in terms over all axes.
+const MAX_INDEX_SIZE: usize = 64;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct KernelSpec {
@@ -68,19 +75,20 @@ pub fn schedule(g: &Graph, targets: &[NodeId], fuse: bool) -> Result<Schedule> {
     loop {
         let roots = choose_roots(g, &order, &required, &heavy, fuse);
         let mut kernels = vec![];
-        let mut too_large = vec![];
+        let mut to_store = vec![];
         for (&root, &reduce) in &roots {
             let (inside, inputs) = contents(g, root, &roots);
             if inputs.len() >= MAX_BUFFERS {
-                too_large.push(split_point(g, &inside, &roots));
+                to_store.push(split_point(g, &inside, &roots));
             }
+            to_store.extend(overgrown(g, root, &roots));
             kernels.push(KernelSpec { root, reduce, inputs });
         }
-        if too_large.is_empty() {
+        if to_store.is_empty() {
             // Roots are sorted by number, and a node is always numbered after its inputs.
             return Ok(Schedule { kernels, outputs, assigns });
         }
-        required.extend(too_large);
+        required.extend(to_store);
     }
 }
 
@@ -206,6 +214,66 @@ fn split_point(g: &Graph, inside: &[NodeId], roots: &Roots) -> NodeId {
         .max_by_key(|&(reads, id)| (reads, std::cmp::Reverse(g.node(id).shape.iter().product::<usize>())));
     // A node reads at most three values, so a kernel reading 30 buffers must do work further down.
     best.expect("a kernel that is too large has a smaller part").1
+}
+
+/// Nodes to store because the kernel's code would otherwise grow out of hand. Every blur reads its input
+/// at two positions, so twenty blurs in a row would read the first input at a million.
+fn overgrown(g: &Graph, root: NodeId, roots: &Roots) -> Vec<NodeId> {
+    let mut to_store = vec![];
+    if matches!(g.node(root).op, Op::Buffer { .. }) || g.node(root).shape.contains(&0) {
+        return to_store;
+    }
+    let mut counter = 0;
+    let mut count = || {
+        counter += 1;
+        counter
+    };
+    // For each node still to be visited: the positions it is read at. A value inside a padding check
+    // cannot be used outside it, so each position comes with the number of the check around it.
+    let mut reads: BTreeMap<NodeId, HashSet<(u32, Vec<Idx>)>> = BTreeMap::new();
+    let start: Vec<Idx> = g.node(root).shape.iter().map(|&d| Idx::var(count(), d)).collect();
+    reads.insert(root, HashSet::from([(0, start)]));
+    // Highest number first, so a node comes after everything that uses it.
+    while let Some((id, mut places)) = reads.pop_last() {
+        let n = g.node(id);
+        if matches!(n.op, Op::Buffer { .. }) || (id != root && roots.contains_key(&id)) {
+            continue;
+        }
+        let too_long = |at: &[Idx]| at.iter().map(Idx::size).sum::<usize>() > MAX_INDEX_SIZE;
+        let grown = places.len() > MAX_COPIES || places.iter().any(|(_, at)| too_long(at));
+        // There is no point in storing constants, and the input of an `Expand` is smaller to store.
+        if grown && id != root && !n.src.is_empty() && n.op != Op::Expand {
+            to_store.push(id);
+            places = HashSet::from([(0, n.shape.iter().map(|&d| Idx::var(count(), d)).collect())]);
+        }
+        for (check, at) in places {
+            let mut read = |src: usize, check: u32, at: Vec<Idx>| {
+                reads.entry(value_of(g, n.src[src])).or_default().insert((check, at));
+            };
+            match &n.op {
+                Op::Reduce(_, axes) => {
+                    let mut inner = at;
+                    for &a in axes {
+                        inner[a] = Idx::var(count(), g.node(n.src[0]).shape[a]);
+                    }
+                    read(0, check, inner);
+                }
+                Op::Gather { axis } => {
+                    let end = axis + g.node(n.src[1]).shape.len();
+                    let picked = Idx::var(count(), g.node(n.src[0]).shape[*axis]);
+                    read(0, check, [&at[..*axis], &[picked], &at[end..]].concat());
+                    read(1, check, at[*axis..end].to_vec());
+                }
+                op if is_movement(op) => {
+                    let view = through_movement(op, &g.node(n.src[0]).shape, &n.shape, &at);
+                    let check = if view.valid.is_empty() { check } else { count() };
+                    read(0, check, view.idx);
+                }
+                _ => (0..n.src.len()).for_each(|i| read(i, check, at.clone())),
+            }
+        }
+    }
+    to_store
 }
 
 #[cfg(test)]

@@ -87,3 +87,50 @@ def test_same_program_twice_with_new_data(fuse):
         data = np.full(2, value, np.float32)
         (out,), _ = g.run([y], {x: data.tobytes()}, device="cpu", fuse=fuse)
         np.testing.assert_array_equal(np.frombuffer(out, np.float32), data * 2)
+
+
+def shuffle(g, x):
+    return g.op("Reshape", [g.op("Permute", [x], [1, 0])], [4, 6])
+
+
+def blur(g, x):
+    left = g.op("Pad", [g.op("Shrink", [x], [(1, 24)])], [(0, 1)])
+    right = g.op("Pad", [g.op("Shrink", [x], [(0, 23)])], [(1, 0)])
+    return g.op("Add", [left, right])
+
+
+def grow(g, x):
+    return g.op("Add", [g.op("Pad", [g.op("Sin", [x])], [(1, 0)]), g.op("Pad", [g.op("Trunc", [x])], [(0, 1)])])
+
+
+def grow_one_side(g, x):
+    return g.op("Add", [g.op("Pad", [g.op(op, [x])], [(1, 0)]) for op in ("Sin", "Trunc")])
+
+
+STEPS = [(shuffle, [4, 6]), (blur, [24]), (grow, [2]), (grow_one_side, [2])]
+
+
+@pytest.mark.parametrize("step, shape", STEPS)
+def test_repeated_steps_do_not_blow_up_the_code(step, shape):
+    def source_size(steps):
+        g = Graph()
+        x = g.buffer(shape, "f32")
+        for _ in range(steps):
+            x = step(g, x)
+        return len(g.source([x]))
+
+    # Twice the steps should need about twice the code.
+    assert source_size(10) < 60_000
+    assert source_size(20) < 3 * source_size(10)
+
+
+@pytest.mark.parametrize("step, shape", STEPS)
+def test_repeated_steps_give_the_right_answer(step, shape):
+    def build(g, x):
+        for _ in range(9):
+            x = step(g, x)
+        return x
+
+    x = np.random.default_rng(0).normal(size=shape).astype(np.float32)
+    got = run(build, x, device="cpu")
+    np.testing.assert_allclose(got, run(build, x, device="interp"), rtol=1e-5, atol=1e-6)

@@ -220,6 +220,28 @@ def test_two_layers(device):
     )
 
 
+def test_max_of_a_recomputed_value(device):
+    """The gradient looks for elements equal to the maximum, so every kernel must round x the same way."""
+
+    def build(g, a, c):
+        square = g.op("Expand", [g.op("Mul", [a, a])], [2])
+        return g.grad(g.op("ReduceMax", [g.op("Add", [square, c])], [0]), [c])
+
+    (got,) = run_many(build, f32(0.3), f32(0.8, 0.3), device=device)
+    np.testing.assert_array_equal(got, f32(1, 0))
+
+
+@pytest.mark.parametrize("x", [f32(0, 3), f32(2, 0, 3), f32(0, 0, 3), f32(1, 2, 3)])
+def test_second_derivative_of_product(x, device):
+    def build(g, x, row):
+        (first,) = g.grad(total(g, g.op("ReduceProd", [x], [0])), [x])
+        return g.grad(total(g, g.op("Mul", [first, row])), [x])
+
+    want = torch.autograd.functional.hessian(lambda x: x.prod(), torch.tensor(x)).numpy()
+    for i, row in enumerate(np.eye(len(x), dtype=np.float32)):
+        np.testing.assert_allclose(run_many(build, x, row, device=device)[0], want[i], rtol=1e-6)
+
+
 def test_second_derivative(device):
     def build(g, x):
         cube = g.op("Mul", [g.op("Mul", [x, x]), x])

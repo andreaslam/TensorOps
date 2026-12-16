@@ -2,7 +2,8 @@
 //!
 //! Every rule here holds exactly, bit for bit, which is why some familiar ones are missing: `x * 0.0`
 //! is not always zero for floats. One thing can change: an error in a value that turns out not to
-//! matter, such as `(1 / 0) * 0` on integers, is no longer reported.
+//! matter, such as `(1 / 0) * 0` on integers, is no longer reported. An `Assign` in such a value is
+//! dropped too, so callers must list the assigns they want among the roots.
 
 use crate::dtype::Scalar;
 use crate::error::Result;

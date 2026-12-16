@@ -2,7 +2,7 @@
 
 import numpy as np
 import pytest
-from helpers import DEVICE_ARGS, DEVICES, run
+from helpers import DEVICE_ARGS, DEVICES, full, run
 from tensorops_core import Graph
 
 
@@ -85,3 +85,29 @@ def test_unused_assign_target_still_needs_data(device):
     a, b = g.buffer([1], "f32"), g.buffer([1], "f32")
     with pytest.raises(ValueError, match="no data"):
         g.run([g.op("Assign", [a, b])], {b: bytes(4)}, **DEVICE_ARGS[device])
+
+
+def test_a_rejected_buffer_does_not_confuse_later_ones():
+    g = Graph()
+    a = g.buffer([1], "f32")
+    with pytest.raises(ValueError, match="too large"):
+        g.buffer([2**62, 8], "f32")
+    b, c = g.buffer([1], "f32"), g.buffer([1], "f32")
+    data = {n: np.float32([v]).tobytes() for n, v in ((a, 1), (b, 2), (c, 3))}
+    _, assigned = g.run([g.op("Assign", [b, a]), g.op("Assign", [c, a])], data)
+    assert assigned == {b: data[a], c: data[a]}
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("hide", ["times zero", "never chosen"])
+def test_assigns_run_even_if_their_value_does_not_matter(hide, device):
+    g = Graph()
+    a = g.buffer([1], "i32")
+    new = g.op("Assign", [a, g.op("Add", [a, a])])
+    if hide == "times zero":
+        y = g.op("Mul", [new, full(g, 0, "i32", [1])])
+    else:
+        y = g.op("Where", [full(g, True, "bool", [1]), a, new])
+    (out,), assigned = g.run([y], {a: np.int32([3]).tobytes()}, **DEVICE_ARGS[device])
+    assert assigned == {a: np.int32([6]).tobytes()}
+    assert out == np.int32([0 if hide == "times zero" else 3]).tobytes()

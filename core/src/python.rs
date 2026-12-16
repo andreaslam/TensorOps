@@ -229,18 +229,19 @@ impl PyGraph {
         device: &str,
         fuse: bool,
     ) -> PyResult<Outputs<'py>> {
-        let result: RunResult = guard(|| {
+        let outputs = guard(|| {
             let inputs = self.bindings(&inputs)?;
-            match device {
+            let result: RunResult = match device {
                 "interp" => interp::eval(&self.graph, &self.ids(&targets)?, &inputs),
                 "cpu" => self.compile(&targets, fuse)?.run(cpu(), &inputs),
                 _ => Err(Error::Invalid(format!("unknown device {device:?}; use cpu or interp"))),
-            }
+            }?;
+            let bytes = |t: &HostTensor| PyBytes::new(py, &t.to_bytes());
+            let assigns =
+                result.assigns.iter().map(|(slot, t)| (self.buffers[*slot as usize], bytes(t))).collect();
+            Ok((result.outputs.iter().map(bytes).collect(), assigns))
         })?;
-        let bytes = |t: &HostTensor| PyBytes::new(py, &t.to_bytes());
-        let assigns =
-            result.assigns.iter().map(|(slot, t)| (self.buffers[*slot as usize], bytes(t))).collect();
-        Ok((result.outputs.iter().map(bytes).collect(), assigns))
+        Ok(outputs)
     }
 }
 

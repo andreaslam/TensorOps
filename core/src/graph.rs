@@ -141,9 +141,9 @@ impl Graph {
 
     /// A new buffer. Each call returns a different one.
     pub fn buffer(&mut self, shape: &[usize], dtype: DType) -> Result<NodeId> {
-        let slot = self.next_slot;
+        let id = self.push(Op::Buffer { slot: self.next_slot }, vec![], dtype, shape.to_vec())?;
         self.next_slot += 1;
-        self.push(Op::Buffer { slot }, vec![], dtype, shape.to_vec())
+        Ok(id)
     }
 
     pub fn constant(&mut self, v: Scalar) -> NodeId {

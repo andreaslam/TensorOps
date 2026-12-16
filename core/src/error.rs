@@ -4,6 +4,9 @@
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+/// How much generated source an error message shows.
+const MAX_SHOWN: usize = 10_000;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
     /// The caller built something that makes no sense, such as adding mismatched shapes.
@@ -23,7 +26,9 @@ impl fmt::Display for Error {
         match self {
             Error::Invalid(m) | Error::MissingCompiler(m) | Error::Runtime(m) => f.write_str(m),
             Error::Compile { source, stderr } => {
-                write!(f, "the C compiler failed:\n{stderr}\nGenerated source:\n{source}")
+                let start: String = source.chars().take(MAX_SHOWN).collect();
+                let more = if start.len() < source.len() { "\n... (cut short)" } else { "" };
+                write!(f, "the C compiler failed:\n{stderr}\nGenerated source:\n{start}{more}")
             }
         }
     }
@@ -44,6 +49,12 @@ pub fn guard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compile_errors_do_not_print_endless_source() {
+        let e = Error::Compile { source: "x".repeat(50_000_000), stderr: "oops".into() }.to_string();
+        assert!(e.contains("oops") && e.contains("cut short") && e.len() < 20_000);
+    }
 
     #[test]
     fn guard_turns_a_panic_into_an_error() {

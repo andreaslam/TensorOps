@@ -25,8 +25,8 @@ const ALIGNMENT: usize = 64;
 pub struct CpuConfig {
     pub compiler: String,
     pub cache_dir: PathBuf,
-    /// Lets `a * b + c` become one instruction that rounds once. Faster and more accurate, but not
-    /// bit-for-bit what the interpreter computes.
+    /// Adds products to a running sum with one instruction that rounds once. Faster and more accurate,
+    /// but not bit-for-bit what the interpreter computes.
     pub contract: bool,
 }
 
@@ -108,9 +108,9 @@ impl CpuDevice {
     fn flags(&self) -> [&'static str; 6] {
         [
             "-O3",
-            // "fast" here only means joining a multiply and an add. Unlike -ffast-math, it never
-            // reorders sums or assumes that nan cannot happen.
-            if self.config.contract { "-ffp-contract=fast" } else { "-ffp-contract=off" },
+            // Otherwise clang may join a multiply and an add in one kernel but not in another, and a
+            // value computed in both would no longer equal itself.
+            "-ffp-contract=off",
             if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
                 "-march=native"
             } else {
@@ -226,7 +226,7 @@ impl Device for CpuDevice {
     }
 
     fn source(&self, nests: &[LoopNest]) -> String {
-        c_source(nests)
+        c_source(nests, self.config.contract)
     }
 
     fn compile(&self, nests: &[LoopNest]) -> Result<CpuProgram> {

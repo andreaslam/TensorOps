@@ -202,6 +202,15 @@ impl Idx {
         })
     }
 
+    /// How long this is when written out, counted in terms.
+    pub fn size(&self) -> usize {
+        let inside = |atom: &Atom| match atom {
+            Atom::Var { .. } => 0,
+            Atom::Div(inner, _) | Atom::Mod(inner, _) | Atom::Assume { inner, .. } => inner.size(),
+        };
+        self.terms.iter().map(|(atom, _)| 1 + inside(atom)).sum()
+    }
+
     pub fn eval(&self, vars: &dyn Fn(u32) -> i64) -> i64 {
         self.terms.iter().map(|(atom, k)| atom.eval(vars) * k).sum::<i64>() + self.constant
     }

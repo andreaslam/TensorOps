@@ -2,7 +2,7 @@
 //!
 //! `grad` walks the graph backwards from the loss and adds ordinary nodes that compute each gradient.
 //! The result is just more graph, so it is optimised like everything else, and it can itself be
-//! differentiated. One limit: where an input of `ReduceProd` is zero, second derivatives are wrong.
+//! differentiated.
 
 use crate::dtype::{DType, Scalar};
 use crate::error::{Error, Result};
@@ -144,13 +144,7 @@ fn inputs_gradients(g: &mut Graph, id: NodeId, out: NodeId) -> Result<Vec<(NodeI
             let grown: Vec<usize> = (0..shape.len()).filter(|&a| shape[a] != node.shape[a]).collect();
             g.reduce(ReduceOp::Sum, out, &grown)?
         }
-        Op::Permute(order) => {
-            let mut inverse = vec![0; order.len()];
-            for (to, &from) in order.iter().enumerate() {
-                inverse[from] = to;
-            }
-            g.permute(out, &inverse)?
-        }
+        Op::Permute(order) => g.permute(out, &inverse_of(&order))?,
         Op::Pad(pads) => {
             let kept: Vec<_> =
                 pads.iter().zip(&shape).map(|(&(before, _), &d)| (before, before + d)).collect();
@@ -177,24 +171,42 @@ fn share_of_max(g: &mut Graph, a: NodeId, b: NodeId, out: NodeId) -> Result<Node
     g.where_(larger, out, otherwise)
 }
 
-/// For each element, the product of every other element along `axes`. Dividing the whole product by
-/// the element would give 0/0 at zeros, so zeros count as 1 in the product and are handled by
-/// counting: if any other element is zero, the answer is zero.
+/// For each element, the product of every other element along `axes`. Dividing the whole product by the
+/// element would be quicker, but is 0/0 at zeros. This takes n * n steps for n elements, and can itself
+/// be differentiated.
 fn product_of_others(g: &mut Graph, x: NodeId, axes: &[usize]) -> Result<NodeId> {
     let shape = g.node(x).shape.clone();
-    let (zero, one) = (filled_like(g, 0.0, x)?, filled_like(g, 1.0, x)?);
-    let nonzero = g.binary(BinaryOp::Ne, x, zero)?;
-    let safe = g.where_(nonzero, x, one)?;
-    let product = g.reduce(ReduceOp::Prod, safe, axes)?;
-    let product = g.expand(product, &shape)?;
-    let inverse = g.unary(UnaryOp::Recip, safe)?;
-    let without_self = mul(g, product, inverse)?;
+    // Bring the axes to the end and treat them as one.
+    let mut order: Vec<usize> = (0..shape.len()).filter(|a| !axes.contains(a)).collect();
+    let rows = order.iter().map(|&a| shape[a]).product();
+    order.extend(axes);
+    let n = axes.iter().map(|&a| shape[a]).product();
+    let moved = g.permute(x, &order)?;
+    let moved_shape = g.node(moved).shape.clone();
 
-    let is_zero = g.where_(nonzero, zero, one)?;
-    let zeros = g.reduce(ReduceOp::Sum, is_zero, axes)?;
-    let zeros = g.expand(zeros, &shape)?;
-    let others_have_zero = g.binary(BinaryOp::Ne, zeros, is_zero)?;
-    g.where_(others_have_zero, zero, without_self)
+    // One row of every element for each element, with that element itself replaced by 1.
+    let all = [rows, n, n];
+    let each = g.reshape(moved, &[rows, 1, n])?;
+    let each = g.expand(each, &all)?;
+    let position = g.range(n, DType::I64)?;
+    let (row, column) = (g.reshape(position, &[1, n, 1])?, g.reshape(position, &[1, 1, n])?);
+    let (row, column) = (g.expand(row, &all)?, g.expand(column, &all)?);
+    let is_other = g.binary(BinaryOp::Ne, row, column)?;
+    let one = filled_like(g, 1.0, each)?;
+    let others = g.where_(is_other, each, one)?;
+    let product = g.reduce(ReduceOp::Prod, others, &[2])?;
+
+    let product = g.reshape(product, &moved_shape)?;
+    g.permute(product, &inverse_of(&order))
+}
+
+/// The order that undoes a `Permute`.
+fn inverse_of(order: &[usize]) -> Vec<usize> {
+    let mut inverse = vec![0; order.len()];
+    for (to, &from) in order.iter().enumerate() {
+        inverse[from] = to;
+    }
+    inverse
 }
 
 /// Puts each element back where `Stride` took it from, with zeros in between.
