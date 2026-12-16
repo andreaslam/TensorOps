@@ -9,12 +9,6 @@ cd /workspace/TensorOps
 git fetch origin
 git reset --hard origin/main
 
-pip install -r requirements.txt
-
-cd tensorops
-maturin develop --release
-
-cd /workspace/TensorOps
 pip install .
 
 exec "$@"

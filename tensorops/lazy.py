@@ -11,7 +11,7 @@ anything built from the old one still gives the old answer.
 import weakref
 
 import numpy as np
-from tensorops_core import Array, Graph
+from .tensorops_core import Array, Graph
 
 # A longer chain of waiting steps is computed as it grows, because compiling time grows with its square.
 MAX_PENDING = 1000

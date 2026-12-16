@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import torch
 from helpers import DEVICES, full, layer, matmul, run_many
-from tensorops_core import Graph
+from tensorops.tensorops_core import Graph
 
 pytestmark = pytest.mark.parametrize("device", DEVICES)
 

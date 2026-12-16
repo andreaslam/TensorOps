@@ -1,7 +1,7 @@
 """Runs small graphs on every device, with NumPy arrays in and out."""
 
 import numpy as np
-from tensorops_core import Graph
+from tensorops.tensorops_core import Graph
 
 # How each tested device is asked for in Graph.run.
 DEVICE_ARGS = {

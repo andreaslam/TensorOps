@@ -7,7 +7,7 @@ import time
 
 import numpy as np
 from mnist_step import Ops, on_device
-from tensorops_core import Graph
+from tensorops.tensorops_core import Graph
 
 
 def transposed(g, x):

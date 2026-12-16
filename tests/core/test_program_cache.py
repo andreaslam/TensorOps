@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pytest
 from helpers import full
-from tensorops_core import Array, Graph, compile_count
+from tensorops.tensorops_core import Array, Graph, compile_count
 
 
 def array(values, dtype=np.float32):

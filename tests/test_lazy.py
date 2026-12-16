@@ -5,7 +5,7 @@ import time
 
 import numpy as np
 import pytest
-from tensorops_core import Graph, compile_count
+from tensorops.tensorops_core import Graph, compile_count
 
 from tensorops import lazy
 from tensorops.lazy import Gradients, ShapeError, apply, const, data, read, realise

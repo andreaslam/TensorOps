@@ -5,7 +5,7 @@ import pickle
 import numpy as np
 import pytest
 import torch
-from tensorops_core import compile_count
+from tensorops.tensorops_core import compile_count
 
 from tensorops.lazy import ShapeError
 from tensorops.tensor import Tensor, TensorContext

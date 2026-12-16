@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from tensorops_core import compile_count
+from tensorops.tensorops_core import compile_count
 
 from tensorops import lazy
 from tensorops.loss import CrossEntropyLoss

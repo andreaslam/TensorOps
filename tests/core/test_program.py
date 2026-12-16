@@ -8,7 +8,7 @@ import threading
 import numpy as np
 import pytest
 from helpers import layer, run
-from tensorops_core import Graph
+from tensorops.tensorops_core import Graph
 
 
 def layer_graph():

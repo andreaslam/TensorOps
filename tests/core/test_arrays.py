@@ -7,7 +7,7 @@ import time
 import numpy as np
 import pytest
 from helpers import NUMPY_TYPES, full, layer
-from tensorops_core import Array, Graph
+from tensorops.tensorops_core import Array, Graph
 
 
 def array(values, dtype="f32"):

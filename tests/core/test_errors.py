@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 from helpers import DEVICE_ARGS, DEVICES, full, run
-from tensorops_core import Graph
+from tensorops.tensorops_core import Graph
 
 
 def test_shape_mismatch_names_both_shapes():

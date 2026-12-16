@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass
 
 import numpy as np
-from tensorops_core import Array, Graph
+from tensorops.tensorops_core import Array, Graph
 
 BATCH = 1024
 SIZES = [784, 256, 256, 256, 10]

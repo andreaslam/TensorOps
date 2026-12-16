@@ -10,7 +10,7 @@ import statistics
 import time
 
 import numpy as np
-from tensorops_core import Array, Graph
+from tensorops.tensorops_core import Array, Graph
 
 BATCH, INPUTS, OUTPUTS = 1024, 784, 256
 

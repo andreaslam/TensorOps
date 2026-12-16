@@ -148,7 +148,7 @@ def test_a_child_forked_during_a_run_can_run_programs():
     """The other thread does not exist in the child, so nothing it had locked may stay locked."""
     code = """
     import os, signal, threading, time
-    from tensorops_core import Array
+    from tensorops.tensorops_core import Array
     want = big_layer()
     g = Graph()
     long = g.buffer([40_000_000], "f32")

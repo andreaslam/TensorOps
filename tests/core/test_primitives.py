@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 from helpers import DEVICE_ARGS, DEVICES, NUMPY_TYPES, full, layer, run
-from tensorops_core import Graph
+from tensorops.tensorops_core import Graph
 
 pytestmark = pytest.mark.parametrize("device", DEVICES)
 

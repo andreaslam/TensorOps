@@ -4,13 +4,14 @@ FROM ubuntu:24.04
 # Prevent interactive prompts during package install
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Install base packages + Python + venv
+# Install base packages + Python + venv. TensorOps compiles its programs with clang when they run.
 RUN apt-get update && \
     bash -c 'for i in {1..5}; do \
         apt-get install -y --no-install-recommends \
         openssh-server tmux git wget curl less locales sudo \
         software-properties-common rsync \
         python3 python3-pip python3-venv \
+        clang \
         && break || sleep 5; \
     done' && \
     rm -rf /var/lib/apt/lists/*
