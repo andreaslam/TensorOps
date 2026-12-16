@@ -272,9 +272,9 @@ mod tests {
     #[test]
     fn empty_dimension() {
         let empty = HostTensor::f32s(&[0, 3], &[]);
-        let out = run(&[empty.clone()], |g, n| g.reduce(ReduceOp::Sum, n[0], &[0])).unwrap();
+        let out = run(std::slice::from_ref(&empty), |g, n| g.reduce(ReduceOp::Sum, n[0], &[0])).unwrap();
         assert_eq!(out, HostTensor::f32s(&[1, 3], &[0.; 3]));
-        let out = run(&[empty.clone()], |g, n| g.reduce(ReduceOp::Prod, n[0], &[0])).unwrap();
+        let out = run(std::slice::from_ref(&empty), |g, n| g.reduce(ReduceOp::Prod, n[0], &[0])).unwrap();
         assert_eq!(out, HostTensor::f32s(&[1, 3], &[1.; 3]));
         let out = run(&[empty], |g, n| g.reshape(n[0], &[3, 0])).unwrap();
         assert_eq!(out, HostTensor::f32s(&[3, 0], &[]));

@@ -352,7 +352,7 @@ mod tests {
     fn part_of_a_split_axis_joins_back_up() {
         // [24] -> [2, 3, 4] -> [6, 4] leaves one division, not three.
         let v = Idx::var(0, 24);
-        let split = through_movement(&Op::Reshape, &[2, 3, 4], &[24], &[v.clone()]);
+        let split = through_movement(&Op::Reshape, &[2, 3, 4], &[24], std::slice::from_ref(&v));
         let joined = through_movement(&Op::Reshape, &[6, 4], &[2, 3, 4], &split.idx);
         assert_eq!(joined.idx, [v.div(4), v.modulo(4)]);
     }
@@ -487,7 +487,7 @@ mod tests {
                 // Split the elements over three axes in a random way.
                 let total: usize = shape.iter().product();
                 let mut divisor = |n: usize| {
-                    let all: Vec<usize> = (1..=n.max(1)).filter(|d| n % d == 0).collect();
+                    let all: Vec<usize> = (1..=n.max(1)).filter(|d| n.is_multiple_of(*d)).collect();
                     all[rng.next(all.len())]
                 };
                 let a = divisor(total);
