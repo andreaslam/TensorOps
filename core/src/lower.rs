@@ -340,7 +340,8 @@ mod tests {
         let back = g.reshape(there, &[4]).unwrap();
         let sum = g.binary(BinaryOp::Add, e, back).unwrap();
         // One load, one exp, one add.
-        assert_eq!(expressions(&lower_one(&g, sum)).len(), 3);
+        let k = KernelSpec { root: sum, reduce: None, inputs: vec![x] };
+        assert_eq!(expressions(&lower(&g, &k, "k", 0, &|_| 1)).len(), 3);
     }
 
     #[test]

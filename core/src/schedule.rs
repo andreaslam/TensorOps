@@ -5,15 +5,18 @@
 //! in choosing the roots: too many means needless memory traffic, too few means repeated work.
 
 use crate::error::{Error, Result};
-use crate::graph::{Graph, NodeId, Op};
+use crate::graph::{BinaryOp, Graph, Node, NodeId, Op, UnaryOp};
 use crate::index::{through_movement, Idx};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The most buffers one kernel may touch, including its output. Metal allows 31.
 pub const MAX_BUFFERS: usize = 30;
 
-/// Computing a shared value again is fine if it reads at most this many buffers.
-const CHEAP_BUFFERS: usize = 3;
+/// Computing a value again is cheap if it reads at most this many stored values...
+const CHEAP_READS: usize = 3;
+
+/// ...and does at most this many operations, none of them slow.
+const CHEAP_OPS: usize = 8;
 
 /// A kernel may write out the same value for at most this many different positions.
 const MAX_COPIES: usize = 8;
@@ -49,10 +52,41 @@ pub fn value_of(g: &Graph, mut id: NodeId) -> NodeId {
     id
 }
 
-/// The steps between a kernel's root and a node that change the index, with their input shapes. It is
-/// `None` if elements of the node may be read more than once, so computing it there repeats work. A
-/// reduce is an ordinary step, because it reads each element of its input exactly once.
-type Route = Option<Vec<(Op, Vec<usize>)>>;
+/// How a kernel reaches one of its nodes.
+#[derive(Debug, Clone, PartialEq)]
+enum Route {
+    /// Each element is read at most once. Holds the steps from the root that change the index, with
+    /// their input shapes. A reduce is an ordinary step, because it reads each element exactly once.
+    Once(Vec<(Op, Vec<usize>)>),
+    /// Elements may be read more than once, so computing the node there repeats work.
+    Repeated,
+}
+
+impl Route {
+    /// Whether every element is read exactly once. A kernel can only run its reduce this way: under a
+    /// padding check, for example, the reduce would have to be skipped for some elements.
+    fn is_direct(&self) -> bool {
+        match self {
+            Route::Once(steps) => {
+                steps.iter().all(|(op, _)| !matches!(op, Op::Pad(_) | Op::Shrink(_) | Op::Stride(_)))
+            }
+            Route::Repeated => false,
+        }
+    }
+
+    /// The route to the inputs of a node that is reached by this one.
+    fn through(self, g: &Graph, n: &Node) -> Route {
+        match (&n.op, self) {
+            (Op::Expand | Op::Gather { .. }, _) | (_, Route::Repeated) => Route::Repeated,
+            (op, Route::Once(mut steps)) => {
+                if is_movement(op) || matches!(op, Op::Reduce(..)) {
+                    steps.push((op.clone(), g.node(n.src[0]).shape.clone()));
+                }
+                Route::Once(steps)
+            }
+        }
+    }
+}
 
 /// Every root, with the reduce in its kernel.
 type Roots = BTreeMap<NodeId, Option<NodeId>>;
@@ -69,11 +103,11 @@ pub fn schedule(g: &Graph, targets: &[NodeId], fuse: bool) -> Result<Schedule> {
     }
     let outputs: Vec<NodeId> = targets.iter().map(|&t| value_of(g, t)).collect();
 
-    let heavy = heavy_nodes(g, &order);
+    let costs = costs(g, &order);
     let mut required: HashSet<NodeId> =
         outputs.iter().chain(assigns.iter().map(|(_, v)| v)).copied().collect();
     loop {
-        let roots = choose_roots(g, &order, &required, &heavy, fuse);
+        let roots = choose_roots(g, &order, &required, &costs, fuse);
         let mut kernels = vec![];
         let mut to_store = vec![];
         for (&root, &reduce) in &roots {
@@ -102,28 +136,66 @@ fn is_work(op: &Op) -> bool {
     !is_movement(op) && !matches!(op, Op::Buffer { .. } | Op::Const(_) | Op::Range | Op::Assign)
 }
 
-/// Nodes that cost too much to compute twice: those that involve a reduce or read many buffers.
-fn heavy_nodes(g: &Graph, order: &[NodeId]) -> HashSet<NodeId> {
-    let mut reads: HashMap<NodeId, BTreeSet<NodeId>> = HashMap::new();
-    let mut heavy = HashSet::new();
+/// What it takes to compute a node again.
+#[derive(Debug, Clone, PartialEq)]
+enum Cost {
+    /// Worth storing whenever it would otherwise be computed twice.
+    High,
+    /// The stored values it reads, and the operations done on them.
+    Low { reads: BTreeSet<NodeId>, ops: BTreeSet<NodeId> },
+}
+
+/// The cost of every node, counted from the nearest values that are stored anyway: buffers, reduces,
+/// and whatever is worth storing before it is repeated.
+fn costs(g: &Graph, order: &[NodeId]) -> HashMap<NodeId, Cost> {
+    let mut costs: HashMap<NodeId, Cost> = HashMap::new();
     for &id in order {
         let n = g.node(id);
-        let mut all = BTreeSet::new();
-        if matches!(n.op, Op::Buffer { .. }) {
-            all.insert(id);
+        let (mut reads, mut ops) = (BTreeSet::new(), BTreeSet::new());
+        let mut high = is_slow(&n.op);
+        for (i, &s) in n.src.iter().enumerate() {
+            let s = value_of(g, s);
+            let repeats = n.op == Op::Expand || (matches!(n.op, Op::Gather { .. }) && i == 0);
+            if matches!(g.node(s).op, Op::Buffer { .. } | Op::Reduce(..))
+                || (repeats && worth_storing(g, s, &costs[&s], false, true))
+            {
+                reads.insert(s);
+                continue;
+            }
+            match &costs[&s] {
+                Cost::High => high = true,
+                Cost::Low { reads: r, ops: o } => {
+                    reads.extend(r);
+                    ops.extend(o);
+                }
+            }
         }
-        for s in &n.src {
-            all.extend(&reads[s]);
+        if is_work(&n.op) {
+            ops.insert(id);
         }
-        let above_heavy = n.src.iter().any(|s| heavy.contains(s));
-        if above_heavy || all.len() > CHEAP_BUFFERS || matches!(n.op, Op::Reduce(..)) {
-            heavy.insert(id);
-            // Everything above is heavy too, so there is no need to keep counting.
-            all.clear();
-        }
-        reads.insert(id, all);
+        high |= reads.len() > CHEAP_READS || ops.len() > CHEAP_OPS;
+        costs.insert(id, if high { Cost::High } else { Cost::Low { reads, ops } });
     }
-    heavy
+    costs
+}
+
+/// Operations that take many times longer than an add.
+fn is_slow(op: &Op) -> bool {
+    matches!(op, Op::Binary(BinaryOp::IDiv | BinaryOp::Mod))
+        || matches!(op, Op::Unary(op) if *op != UnaryOp::Trunc)
+}
+
+/// Whether to store a node that is not a reduce, rather than compute it wherever it is needed.
+/// `shared` means by several kernels, and `repeated` means many times inside one.
+fn worth_storing(g: &Graph, id: NodeId, cost: &Cost, shared: bool, repeated: bool) -> bool {
+    let elements = |id: NodeId| g.node(id).shape.iter().product::<usize>();
+    match cost {
+        Cost::High => shared || repeated,
+        // Storing something larger than what it is made from costs more memory than it saves work.
+        Cost::Low { reads, ops } => {
+            repeated && !ops.is_empty() && elements(id) <= reads.iter().map(|&r| elements(r)).sum()
+        }
+    }
 }
 
 /// Walks from the outputs back to the inputs, deciding for each node whether it joins the kernels
@@ -132,7 +204,7 @@ fn choose_roots(
     g: &Graph,
     order: &[NodeId],
     required: &HashSet<NodeId>,
-    heavy: &HashSet<NodeId>,
+    costs: &HashMap<NodeId, Cost>,
     fuse: bool,
 ) -> Roots {
     let mut roots = Roots::new();
@@ -150,14 +222,18 @@ fn choose_roots(
                 let shared = used_by.len() > 1;
                 let is_reduce = matches!(n.op, Op::Reduce(..));
                 let only_feeds_a_reduce = !shared && matches!(g.node(*user).op, Op::Reduce(..));
-                (heavy.contains(&id) && (shared || route.is_none()))
-                    || (is_reduce && roots[user].is_some())
-                    || (!fuse && !only_feeds_a_reduce)
+                let repeated = used_by.values().any(|route| *route == Route::Repeated);
+                let store = if is_reduce {
+                    shared || !route.is_direct() || roots[user].is_some()
+                } else {
+                    worth_storing(g, id, &costs[&id], shared, repeated)
+                };
+                store || (!fuse && !only_feeds_a_reduce)
             }
         };
         let kernels = if needs_kernel {
             roots.insert(id, None);
-            BTreeMap::from([(id, Some(vec![]))])
+            BTreeMap::from([(id, Route::Once(vec![]))])
         } else {
             used_by
         };
@@ -165,19 +241,12 @@ fn choose_roots(
             if matches!(n.op, Op::Reduce(..)) {
                 roots.insert(root, Some(id));
             }
-            let below: Route = match &n.op {
-                Op::Reshape | Op::Permute(_) | Op::Reduce(..) => route.map(|mut steps| {
-                    steps.push((n.op.clone(), g.node(n.src[0]).shape.clone()));
-                    steps
-                }),
-                op if is_movement(op) || matches!(op, Op::Gather { .. }) => None,
-                _ => route,
-            };
+            let below = route.through(g, n);
             for &s in &n.src {
                 let routes = uses.entry(value_of(g, s)).or_default();
                 let seen = routes.entry(root).or_insert_with(|| below.clone());
                 if *seen != below {
-                    *seen = None;
+                    *seen = Route::Repeated;
                 }
             }
         }
@@ -281,9 +350,9 @@ mod tests {
     use super::*;
     use crate::autograd::grad;
     use crate::dtype::{DType, Scalar};
-    use crate::graph::{BinaryOp::*, ReduceOp, UnaryOp};
+    use crate::graph::{BinaryOp::*, ReduceOp};
     use crate::simplify::simplify;
-    use crate::testing::layer;
+    use crate::testing::{layer, matmul};
     use std::collections::HashSet;
 
     fn buffers<const N: usize>(g: &mut Graph, shape: &[usize]) -> [NodeId; N] {
@@ -460,6 +529,64 @@ mod tests {
             vec![g.unary(UnaryOp::Exp, picked).unwrap()]
         });
         assert_eq!(n, [2, 3]);
+    }
+
+    /// Kernel counts, with fusion, for `change(x) @ w`.
+    fn matmul_after(change: impl Fn(&mut Graph, NodeId) -> NodeId) -> usize {
+        let n = counts(|g| {
+            let (x, w) = (g.buffer(&[8, 6], DType::F32).unwrap(), g.buffer(&[6, 5], DType::F32).unwrap());
+            let x = change(g, x);
+            vec![matmul(g, x, w).unwrap()]
+        });
+        n[0]
+    }
+
+    #[test]
+    fn costly_work_is_not_repeated_in_a_matmul() {
+        assert_eq!(matmul_after(|g, x| g.unary(UnaryOp::Sin, x).unwrap()), 2);
+    }
+
+    #[test]
+    fn cheap_work_on_a_matmul_input_is_stored() {
+        let n = matmul_after(|g, x| {
+            let two = filled_like(g, 2.0, x);
+            g.binary(Mul, x, two).unwrap()
+        });
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn a_large_cheap_value_is_not_stored() {
+        // The distance between every pair from two sets of points, and its gradient.
+        let mut g = Graph::new();
+        let (a, b) = (g.buffer(&[24, 16], DType::F32).unwrap(), g.buffer(&[20, 16], DType::F32).unwrap());
+        let (left, right) = (g.reshape(a, &[24, 1, 16]).unwrap(), g.reshape(b, &[1, 20, 16]).unwrap());
+        let (left, right) = (g.expand(left, &[24, 20, 16]).unwrap(), g.expand(right, &[24, 20, 16]).unwrap());
+        let minus = filled_like(&mut g, -1.0, right);
+        let right = g.binary(Mul, right, minus).unwrap();
+        let gap = g.binary(Add, left, right).unwrap();
+        let squared = g.binary(Mul, gap, gap).unwrap();
+        let distance = g.reduce(ReduceOp::Sum, squared, &[2]).unwrap();
+        let distance = g.unary(UnaryOp::Sqrt, distance).unwrap();
+        let loss = g.reduce(ReduceOp::Sum, distance, &[0, 1, 2]).unwrap();
+        let mut targets = vec![loss];
+        targets.extend(grad(&mut g, loss, &[a, b]).unwrap());
+        let targets = simplify(&mut g, &targets).unwrap();
+        let s = schedule(&g, &targets, true).unwrap();
+        check(&g, &s);
+        let sizes: Vec<usize> = s.kernels.iter().map(|k| g.node(k.root).shape.iter().product()).collect();
+        assert!(sizes.iter().all(|&n| n <= 24 * 20), "{sizes:?}");
+    }
+
+    #[test]
+    fn a_shrink_does_not_break_fusion() {
+        let n = counts(|g| {
+            let [x] = buffers(g, &[8]);
+            let sin = g.unary(UnaryOp::Sin, x).unwrap();
+            let part = g.shrink(sin, &[(2, 6)]).unwrap();
+            vec![g.unary(UnaryOp::Exp, part).unwrap()]
+        });
+        assert_eq!(n, [1, 2]);
     }
 
     #[test]
