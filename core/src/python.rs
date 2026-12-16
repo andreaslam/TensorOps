@@ -231,11 +231,12 @@ impl PyGraph {
     ) -> PyResult<Outputs<'py>> {
         let outputs = guard(|| {
             let inputs = self.bindings(&inputs)?;
-            let result: RunResult = match device {
+            // Other Python threads can run in the meantime.
+            let result: RunResult = py.allow_threads(|| match device {
                 "interp" => interp::eval(&self.graph, &self.ids(&targets)?, &inputs),
                 "cpu" => self.compile(&targets, fuse)?.run(cpu(), &inputs),
                 _ => Err(Error::Invalid(format!("unknown device {device:?}; use cpu or interp"))),
-            }?;
+            })?;
             let bytes = |t: &HostTensor| PyBytes::new(py, &t.to_bytes());
             let assigns =
                 result.assigns.iter().map(|(slot, t)| (self.buffers[*slot as usize], bytes(t))).collect();

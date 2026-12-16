@@ -6,7 +6,8 @@ use crate::codegen::c::{c_source, BAD_INDEX, DIVIDED_BY_ZERO};
 use crate::device::{BufferId, Device};
 use crate::error::{Error, Result};
 use crate::lower::LoopNest;
-use crate::tile::{tile, TileRules};
+use crate::threads::Pool;
+use crate::tile::{share, tile, TileRules};
 use libloading::Library;
 use sha2::{Digest, Sha256};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
@@ -33,10 +34,16 @@ pub struct CpuConfig {
     /// Gives bit-for-bit the interpreter's answers, for tests. Otherwise sums of floats are faster, but
     /// round differently: in another order, and once instead of twice when adding a product.
     pub exact: bool,
+    pub threads: usize,
+    /// Kernels with less work than this run on one thread. See `LoopNest::work`.
+    pub share_above: usize,
 }
 
+/// Below this, waking the other threads takes longer than the work itself.
+const SHARE_ABOVE: usize = 200_000;
+
 impl CpuConfig {
-    /// Reads `TENSOROPS_CC` and `TENSOROPS_CACHE`.
+    /// Reads `TENSOROPS_CC`, `TENSOROPS_CACHE` and `TENSOROPS_THREADS`.
     pub fn from_env() -> CpuConfig {
         let cache_dir = env::var_os("TENSOROPS_CACHE").map(PathBuf::from).unwrap_or_else(|| {
             let home = env::var_os("HOME").map(PathBuf::from).unwrap_or_else(env::temp_dir);
@@ -44,7 +51,9 @@ impl CpuConfig {
             home.join(caches).join("tensorops")
         });
         let compiler = env::var("TENSOROPS_CC").unwrap_or_else(|_| "clang".into());
-        CpuConfig { compiler, cache_dir, exact: false }
+        let threads = env::var("TENSOROPS_THREADS").ok().and_then(|n| n.parse().ok()).filter(|&n| n > 0);
+        let threads = threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
+        CpuConfig { compiler, cache_dir, exact: false, threads, share_above: SHARE_ABOVE }
     }
 }
 
@@ -78,10 +87,18 @@ impl Drop for Memory {
     }
 }
 
-type Kernel = unsafe extern "C" fn(*const *mut c_void) -> i32;
+type Function = unsafe extern "C" fn(*const *mut c_void, i64, i64) -> i32;
+
+struct Kernel {
+    name: String,
+    function: Function,
+    /// Turns of the outermost loop.
+    turns: usize,
+    shared: bool,
+}
 
 pub struct CpuProgram {
-    kernels: Vec<(String, Kernel)>,
+    kernels: Vec<Kernel>,
     /// How many buffers the kernels expect.
     slots: usize,
     /// Keeps the code behind `kernels` in memory.
@@ -93,7 +110,16 @@ pub struct CpuDevice {
     buffers: Mutex<HashMap<u64, Memory>>,
     next_buffer: AtomicU64,
     version: OnceLock<String>,
+    /// Started by the first kernel that is large enough.
+    pool: OnceLock<Pool>,
 }
+
+/// The program's buffers, for use by several threads.
+struct Pointers(Vec<*mut c_void>);
+
+// Safety: threads only read the list. What they do with the memory is up to the kernels, whose parts
+// write to different places.
+unsafe impl Sync for Pointers {}
 
 impl CpuDevice {
     pub fn new(config: CpuConfig) -> CpuDevice {
@@ -102,6 +128,7 @@ impl CpuDevice {
             buffers: Mutex::default(),
             next_buffer: AtomicU64::new(0),
             version: OnceLock::new(),
+            pool: OnceLock::new(),
         }
     }
 
@@ -186,15 +213,24 @@ fn cache_error(path: &Path, e: std::io::Error) -> Error {
 }
 
 /// Loads a compiled program, or says why it cannot be.
-fn load(path: &Path, nests: &[LoopNest]) -> std::result::Result<CpuProgram, libloading::Error> {
+fn load(
+    path: &Path,
+    nests: &[LoopNest],
+    share_above: usize,
+) -> std::result::Result<CpuProgram, libloading::Error> {
     // Safety: the file was compiled from our own source, which runs nothing when it is loaded.
     let library = unsafe { Library::new(path)? };
     let mut kernels = vec![];
     for nest in nests {
         // Safety: `c_source` gives every kernel this signature. The library outlives the pointer,
         // because `CpuProgram` holds both.
-        let kernel = unsafe { *library.get::<Kernel>(nest.name.as_bytes())? };
-        kernels.push((nest.name.clone(), kernel));
+        let function = unsafe { *library.get::<Function>(nest.name.as_bytes())? };
+        kernels.push(Kernel {
+            name: nest.name.clone(),
+            function,
+            turns: nest.loops.first().map_or(1, |l| l.size),
+            shared: nest.work() >= share_above,
+        });
     }
     let slots = nests.iter().flat_map(|n| &n.bufs).map(|b| b.slot + 1).max().unwrap_or(0);
     Ok(CpuProgram { kernels, slots, _library: library })
@@ -231,7 +267,9 @@ impl Device for CpuDevice {
     }
 
     fn optimise(&self, nest: LoopNest) -> Vec<LoopNest> {
-        tile(nest, &TileRules { exact: self.config.exact, ..TILES })
+        let parts = tile(nest, &TileRules { exact: self.config.exact, ..TILES }).into_iter();
+        let CpuConfig { threads, share_above, .. } = self.config;
+        parts.map(|part| if part.work() >= share_above { share(part, threads) } else { part }).collect()
     }
 
     fn source(&self, nests: &[LoopNest]) -> String {
@@ -240,6 +278,7 @@ impl Device for CpuDevice {
 
     fn compile(&self, nests: &[LoopNest]) -> Result<CpuProgram> {
         let source = self.source(nests);
+        let share_above = self.config.share_above;
         let version = self.version()?;
         // Anything that could change the machine code is part of the name.
         let mut key = Sha256::new();
@@ -251,14 +290,15 @@ impl Device for CpuDevice {
         fs::create_dir_all(dir).map_err(|e| cache_error(dir, e))?;
         let path = dir.join(format!("{:x}.{}", key.finalize(), env::consts::DLL_EXTENSION));
         if path.exists() {
-            if let Ok(program) = load(&path, nests) {
+            if let Ok(program) = load(&path, nests, share_above) {
                 return Ok(program);
             }
             // A damaged file. Make it again.
             fs::remove_file(&path).map_err(|e| cache_error(&path, e))?;
         }
         self.build(&source, &path)?;
-        load(&path, nests).map_err(|e| Error::Runtime(format!("cannot load {}: {e}", path.display())))
+        load(&path, nests, share_above)
+            .map_err(|e| Error::Runtime(format!("cannot load {}: {e}", path.display())))
     }
 
     fn run(&self, exe: &CpuProgram, ids: &[BufferId]) -> Result<()> {
@@ -271,15 +311,21 @@ impl Device for CpuDevice {
         }
         // Holding the lock until the end stops another thread from freeing memory in use.
         let buffers = self.buffers();
-        let pointers = ids
-            .iter()
-            .map(|&b| Ok(find(&buffers, b, None)?.start.cast()))
-            .collect::<Result<Vec<*mut c_void>>>()?;
-        for (name, kernel) in &exe.kernels {
+        let pointers = ids.iter().map(|&b| Ok(find(&buffers, b, None)?.start.cast()));
+        let pointers = Pointers(pointers.collect::<Result<_>>()?);
+        for Kernel { name, function, turns, shared } in &exe.kernels {
+            let pointers = &pointers;
             // Safety: every slot the kernel uses exists, and the caller promises that each buffer is
             // as large as the graph says. Every index is in range: loads from movement ops by
-            // construction, and loads from `Gather` because the kernel checks them.
-            match unsafe { kernel(pointers.as_ptr()) } {
+            // construction, and loads from `Gather` because the kernel checks them. Each turn of the
+            // outermost loop writes to its own part of the output.
+            let part = |start, end| unsafe { function(pointers.0.as_ptr(), start, end) };
+            let code = if *shared {
+                self.pool.get_or_init(|| Pool::new(self.config.threads)).run(*turns, &part)
+            } else {
+                part(0, *turns as i64)
+            };
+            match code {
                 0 => {}
                 BAD_INDEX => {
                     return Err(Error::Runtime(format!("Gather: an index is out of range, in kernel {name}")))
@@ -330,7 +376,7 @@ mod tests {
         }
 
         fn config(&self) -> CpuConfig {
-            CpuConfig { compiler: "clang".into(), cache_dir: self.0.join("cache"), exact: false }
+            CpuConfig { compiler: "clang".into(), cache_dir: self.0.join("cache"), ..CpuConfig::from_env() }
         }
 
         fn device(&self) -> CpuDevice {

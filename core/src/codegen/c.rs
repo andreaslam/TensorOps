@@ -51,8 +51,10 @@ const HELPERS: [(&str, &str); 11] = [
     ),
 ];
 
-/// One C file holding a function for each kernel: `int32_t NAME(void *const *b)`. `b` is the
-/// program's list of buffers, and the result is 0 or one of the codes above.
+/// One C file holding a function for each kernel:
+/// `int32_t NAME(void *const *b, int64_t start, int64_t end)`. `b` is the program's list of buffers, and
+/// the result is 0 or one of the codes above. Only turns `start..end` of the outermost loop run, so
+/// that threads can share a kernel.
 ///
 /// Unless `exact`, adding a product to a running sum is one instruction that rounds once. Nowhere else:
 /// two kernels may compute the same value, and both must get the same bits. A reduce is never computed
@@ -123,7 +125,10 @@ fn kernel(nest: &LoopNest, exact: bool) -> String {
     };
     let parameters: Vec<String> = nest.bufs.iter().enumerate().map(parameter).collect();
     let arguments: Vec<String> = nest.bufs.iter().map(|buf| format!("b[{}]", buf.slot)).collect();
-    p.open_loops(&nest.loops);
+    if let Some((LoopVar { id, .. }, inner)) = nest.loops.split_first() {
+        p.open_loop(*id, "start", "end");
+        p.open_loops(inner);
+    }
     if let Some(r) = &nest.reduce {
         let dtype = r.start.dtype();
         let (ty, start) = (c_type(dtype), literal(r.start));
@@ -160,8 +165,8 @@ fn kernel(nest: &LoopNest, exact: bool) -> String {
     let (name, body) = (&nest.name, p.text);
     let (parameters, arguments) = (parameters.join(", "), arguments.join(", "));
     format!(
-        "static int32_t {name}_body({parameters}) {{\n{body}}}\n\n\
-         int32_t {name}(void *const *b) {{\n    return {name}_body({arguments});\n}}\n"
+        "static int32_t {name}_body({parameters}, int64_t start, int64_t end) {{\n{body}}}\n\n\
+         int32_t {name}(void *const *b, int64_t start, int64_t end) {{\n    return {name}_body({arguments}, start, end);\n}}\n"
     )
 }
 
@@ -184,9 +189,13 @@ impl Printer {
 
     fn open_loops(&mut self, loops: &[LoopVar]) {
         for LoopVar { id, size } in loops {
-            self.line(&format!("for (int64_t v{id} = 0; v{id} < {size}; v{id}++) {{"));
-            self.depth += 1;
+            self.open_loop(*id, "0", &size.to_string());
         }
+    }
+
+    fn open_loop(&mut self, id: u32, start: &str, end: &str) {
+        self.line(&format!("for (int64_t v{id} = {start}; v{id} < {end}; v{id}++) {{"));
+        self.depth += 1;
     }
 
     fn close(&mut self, braces: usize) {
@@ -349,8 +358,8 @@ mod tests {
         let y = layer(&mut g, x, w, b).unwrap();
         let c = source(&g, y);
         for line in [
-            "int32_t k0(void *const *b) {",
-            "for (int64_t v0 = 0; v0 < 8; v0++) {",
+            "int32_t k0(void *const *b, int64_t start, int64_t end) {",
+            "for (int64_t v0 = start; v0 < end; v0++) {",
             "float acc = -0.0f;",
             "for (int64_t v2 = 0; v2 < 6; v2++) {",
             "out[5*v0 + v1] = ",
@@ -368,8 +377,8 @@ mod tests {
         let x = g.buffer(&[4], DType::F32).unwrap();
         let y = g.binary(BinaryOp::Add, x, x).unwrap();
         let c = source(&g, y);
-        assert!(c.contains("static int32_t k0_body(float *restrict out, const float *in1) {"), "{c}");
-        assert!(c.contains("return k0_body(b[1], b[0]);"), "{c}");
+        assert!(c.contains("static int32_t k0_body(float *restrict out, const float *in1, "), "{c}");
+        assert!(c.contains("return k0_body(b[1], b[0], start, end);"), "{c}");
     }
 
     #[test]

@@ -107,6 +107,17 @@ fn split_into_lanes(nest: &LoopNest, loads: &[Idx], rules: &TileRules) -> Option
     Some(nest)
 }
 
+/// Moves a loop with a turn for each thread to the outside, where it can be shared out. Outputs do not
+/// depend on each other, so the order of these loops never matters.
+pub fn share(mut nest: LoopNest, threads: usize) -> LoopNest {
+    let enough = nest.loops.iter().position(|l| l.size >= threads);
+    let best = enough.or_else(|| (0..nest.loops.len()).rev().max_by_key(|&i| nest.loops[i].size));
+    if let Some(i) = best {
+        nest.loops[..=i].rotate_right(1);
+    }
+    nest
+}
+
 /// The index of every load inside the reduce, if the reduce can run in blocks.
 fn blockable_loads(nest: &LoopNest) -> Option<Vec<Idx>> {
     let mut loads = vec![];
@@ -318,6 +329,21 @@ mod tests {
         assert_eq!(lanes(&nests[0]), [4, 1]);
         let passes = &nests[0].reduce.as_ref().unwrap().passes;
         assert_eq!([sizes(&passes[0].loops), sizes(&passes[1].loops)], [[2], [2]]);
+    }
+
+    #[test]
+    fn the_shared_loop_has_enough_turns() {
+        let shared = |sizes: &[usize]| {
+            let mut g = Graph::new();
+            let x = g.buffer(sizes, DType::F32).unwrap();
+            let y = g.binary(BinaryOp::Add, x, x).unwrap();
+            super::tests::sizes(&share(tiled(&g, y, &RULES).remove(0), 8).loops)
+        };
+        assert_eq!(shared(&[16, 100, 3]), [16, 100, 3]);
+        assert_eq!(shared(&[2, 3, 100, 200]), [100, 2, 3, 200]);
+        assert_eq!(shared(&[2, 5, 3]), [5, 2, 3]);
+        assert_eq!(shared(&[4, 4]), [4, 4]);
+        assert!(shared(&[]).is_empty());
     }
 
     #[test]

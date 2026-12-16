@@ -136,6 +136,19 @@ pub struct LoopNest {
     pub next_var: u32,
 }
 
+impl LoopNest {
+    /// Roughly how many operations this takes.
+    pub fn work(&self) -> usize {
+        let turns = |loops: &[LoopVar]| loops.iter().fold(1, |n: usize, l| n.saturating_mul(l.size));
+        let once = |value: &ExprRef| expressions([value]).len();
+        let reduce = self.reduce.iter().flat_map(|r| &r.passes).map(|pass| {
+            turns(&pass.loops).saturating_mul(turns(pass.lanes.as_slice())).saturating_mul(once(&pass.value))
+        });
+        let each = reduce.fold(once(&self.value), usize::saturating_add);
+        turns(&self.loops).saturating_mul(turns(&self.block)).saturating_mul(each)
+    }
+}
+
 /// `output` is the slot to write to, and `slot_of` gives the slot of each input.
 pub fn lower(
     g: &Graph,

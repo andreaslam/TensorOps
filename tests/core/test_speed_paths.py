@@ -1,6 +1,10 @@
 """Everything that exists only for speed must still give the right answers."""
 
+import os
+import subprocess
 import sys
+import textwrap
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -67,3 +71,69 @@ def test_nan_wins_a_maximum_from_anywhere(device):
     x = np.tile(np.arange(11, dtype=np.float32), (11, 1))
     np.fill_diagonal(x, np.nan)
     assert np.isnan(run(lambda g, x: g.op("ReduceMax", [x], [1]), x, device=device)).all()
+
+
+def in_new_process(code, **env):
+    """Runs Python code on its own, because the number of threads is read once per process."""
+    folder = str(Path(__file__).parent)
+    start = f"import sys; sys.path.insert(0, {folder!r})\nimport numpy as np\nfrom helpers import *\n"
+    done = subprocess.run(
+        [sys.executable, "-c", start + textwrap.dedent(code)],
+        env={**os.environ, **env},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+# Large enough to be shared between threads.
+BIG_LAYER = """
+rng = np.random.default_rng(0)
+x, w, b = (rng.uniform(-1, 1, s).astype(np.float32) for s in ((515, 130), (130, 259), (259,)))
+def big_layer():
+    return run(layer, x, w, b, device="cpu")
+"""
+
+
+def test_the_number_of_threads_does_not_change_the_answer():
+    code = BIG_LAYER + "import hashlib; print(hashlib.sha256(big_layer().tobytes()).hexdigest())"
+    results = {in_new_process(code, TENSOROPS_THREADS=n) for n in ("1", "2", "7", "64")}
+    assert len(results) == 1
+
+
+def test_a_bad_index_on_another_thread_is_reported():
+    x = np.arange(1000, dtype=np.float32)
+    index = np.arange(400_000, dtype=np.int32) % 1000
+    build = lambda g, x, i: g.op("Sqrt", [g.op("Gather", [x, i], 0)])  # noqa: E731
+    bad = index.copy()
+    bad[-1] = 1000
+    with pytest.raises(RuntimeError, match="out of range"):
+        run(build, x, bad, device="cpu")
+    np.testing.assert_array_equal(run(build, x, index, device="cpu"), np.sqrt(x[index]))
+
+
+def test_several_python_threads_at_once():
+    rng = np.random.default_rng(0)
+    x, w, b = (rng.uniform(-1, 1, s).astype(np.float32) for s in ((256, 100), (100, 128), (128,)))
+    want = run(layer, x, w, b, device="cpu")
+    with ThreadPoolExecutor(4) as pool:
+        jobs = [pool.submit(run, layer, x, w, b, device="cpu") for _ in range(200)]
+        for job in jobs:
+            np.testing.assert_array_equal(job.result(timeout=60), want)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_a_forked_child_can_run_programs():
+    """The threads of the parent do not exist in the child, so the child must not wait for them."""
+    code = """
+    import os, signal
+    want = big_layer()
+    child = os.fork()
+    if child == 0:
+        signal.alarm(10)  # Ends the child if it hangs.
+        os._exit(0 if (big_layer() == want).all() else 1)
+    assert os.waitpid(child, 0)[1] == 0
+    """
+    in_new_process(BIG_LAYER + textwrap.dedent(code))

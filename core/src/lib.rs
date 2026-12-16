@@ -20,4 +20,5 @@ pub mod schedule;
 pub mod simplify;
 #[doc(hidden)]
 pub mod testing;
+pub mod threads;
 pub mod tile;

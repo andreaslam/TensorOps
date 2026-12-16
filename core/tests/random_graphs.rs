@@ -87,7 +87,13 @@ fn check_many(make: fn(&mut Rng) -> Example, exact: bool) {
     let seeds =
         std::env::var("TENSOROPS_FUZZ").map_or(100, |n| n.parse().expect("TENSOROPS_FUZZ is a number"));
     let cache_dir = std::env::temp_dir().join(format!("tensorops-random-{}-{exact}", std::process::id()));
-    let config = CpuConfig { cache_dir: cache_dir.clone(), exact, ..CpuConfig::from_env() };
+    let config = CpuConfig {
+        cache_dir: cache_dir.clone(),
+        exact,
+        threads: 3,
+        share_above: 0,
+        ..CpuConfig::from_env()
+    };
     let next = AtomicU64::new(1);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let failures: Vec<String> = std::thread::scope(|s| {
