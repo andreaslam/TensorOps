@@ -24,14 +24,14 @@ const ALIGNMENT: usize = 64;
 
 /// The fastest of several sizes tried on an M5 Pro. The 64 running totals fill half of the 32 vector
 /// registers, which leaves room for the numbers being read.
-const TILES: TileRules = TileRules { rows: 4, columns: 16 };
+const TILES: TileRules = TileRules { rows: 4, columns: 16, square: 4, lanes: 4, exact: false };
 
 #[derive(Debug, Clone)]
 pub struct CpuConfig {
     pub compiler: String,
     pub cache_dir: PathBuf,
-    /// Gives bit-for-bit the interpreter's answers, for tests. Otherwise, adding a product to a running
-    /// sum is one instruction that rounds once, which is faster and more accurate.
+    /// Gives bit-for-bit the interpreter's answers, for tests. Otherwise sums of floats are faster, but
+    /// round differently: in another order, and once instead of twice when adding a product.
     pub exact: bool,
 }
 
@@ -231,7 +231,7 @@ impl Device for CpuDevice {
     }
 
     fn optimise(&self, nest: LoopNest) -> Vec<LoopNest> {
-        tile(nest, &TILES)
+        tile(nest, &TileRules { exact: self.config.exact, ..TILES })
     }
 
     fn source(&self, nests: &[LoopNest]) -> String {

@@ -292,3 +292,119 @@ impl Builder<'_> {
         }))
     }
 }
+
+/// Every result of `random_whole_number_graph` stays below this, so that `f32` holds it exactly.
+const EXACT: f64 = (1 << 24) as f64;
+
+/// A random valid program on small whole numbers stored as `f32`. Adding them in another order, or
+/// with fewer roundings, cannot change the answer. Axes can have size 0, and can be long enough to
+/// fill a block with some left over.
+pub fn random_whole_number_graph(rng: &mut Rng) -> (Graph, Vec<NodeId>, HashMap<u32, HostTensor>) {
+    let mut g = Graph::new();
+    // All shapes are made from a few sizes, so that many of them fit together.
+    let empty = rng.next(12) == 0;
+    let sizes: Vec<usize> = (0..3)
+        .map(|i| if empty && i == 0 { 0 } else { [1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 20][rng.next(11)] })
+        .collect();
+    let mut inputs = HashMap::new();
+    // Each node with the largest magnitude it can have.
+    let mut pool: Vec<(NodeId, f64)> = vec![];
+    for slot in 0..3 {
+        let shape: Vec<usize> =
+            (0..rng.next(2) + 1 + (slot == 0) as usize).map(|_| sizes[rng.next(3)]).collect();
+        let data = (0..shape.iter().product()).map(|_| Scalar::F32(rng.next(17) as f32 - 8.0)).collect();
+        pool.push((g.buffer(&shape, DType::F32).expect("small shapes are valid"), 8.0));
+        inputs.insert(slot, HostTensor { dtype: DType::F32, shape, data });
+    }
+    let wanted = pool.len() + rng.next(10) + 3;
+    while pool.len() < wanted {
+        let picked = pool[pool.len() - 1 - rng.next(pool.len().min(4))];
+        let new = whole_number_op(&mut g, rng, &pool, picked).expect("only valid graphs are made");
+        let small = |id| g.node(id).shape.iter().product::<usize>() <= 3 * MAX_ELEMENTS;
+        pool.extend(new.filter(|&(id, largest)| largest < EXACT && small(id)));
+    }
+    let targets = (0..rng.next(3) + 1).map(|_| pool[pool.len() - 1 - rng.next(4)].0).collect();
+    (g, targets, inputs)
+}
+
+/// One more op on `x`, whose numbers are at most `largest`. `None` if the op picked does not fit.
+fn whole_number_op(
+    g: &mut Graph,
+    rng: &mut Rng,
+    pool: &[(NodeId, f64)],
+    (x, largest): (NodeId, f64),
+) -> Result<Option<(NodeId, f64)>> {
+    let shape = g.node(x).shape.clone();
+    let rank = shape.len();
+    let elements: usize = shape.iter().product();
+    let axes: Vec<usize> = (0..rank).filter(|_| rng.next(2) == 0).collect();
+    Ok(Some(match rng.next(12) {
+        0..=2 => {
+            let alike: Vec<_> = pool.iter().filter(|(y, _)| g.node(*y).shape == shape).copied().collect();
+            let (y, other) = alike[rng.next(alike.len())];
+            match rng.next(4) {
+                0 => (g.binary(BinaryOp::Add, x, y)?, largest + other),
+                1 => (g.binary(BinaryOp::Mul, x, y)?, largest * other),
+                2 => (g.binary(BinaryOp::Max, x, y)?, largest.max(other)),
+                _ => {
+                    let less = g.binary(BinaryOp::Lt, x, y)?;
+                    (g.where_(less, y, x)?, largest.max(other))
+                }
+            }
+        }
+        3..=5 => {
+            // A matrix multiply, with each side turned if that is what makes it fit.
+            let (other, size) = pool[rng.next(pool.len())];
+            let (a, b) = (shape, g.node(other).shape.clone());
+            if a.len() != 2 || b.len() != 2 {
+                return Ok(None);
+            }
+            let fits: Vec<(bool, bool)> = [(false, false), (false, true), (true, false), (true, true)]
+                .into_iter()
+                .filter(|&(turn_a, turn_b)| a[!turn_a as usize] == b[turn_b as usize])
+                .collect();
+            if fits.is_empty() {
+                return Ok(None);
+            }
+            let (turn_a, turn_b) = fits[rng.next(fits.len())];
+            let left = if turn_a { g.permute(x, &[1, 0])? } else { x };
+            let right = if turn_b { g.permute(other, &[1, 0])? } else { other };
+            (matmul(g, left, right)?, largest * size * a[!turn_a as usize] as f64)
+        }
+        6 | 7 => {
+            let count: usize = axes.iter().map(|&a| shape[a]).product();
+            // The largest of nothing is minus infinity, which is not a whole number.
+            if rng.next(3) == 0 && count > 0 {
+                (g.reduce(ReduceOp::Max, x, &axes)?, largest)
+            } else {
+                (g.reduce(ReduceOp::Sum, x, &axes)?, largest * count.max(1) as f64)
+            }
+        }
+        8 => {
+            let order: Vec<usize> = (0..rank).rev().collect();
+            (g.permute(x, &order)?, largest)
+        }
+        9 => {
+            let n = rng.next(20) + 1;
+            if rank > 3 || elements * n > 3 * MAX_ELEMENTS {
+                return Ok(None);
+            }
+            let x = g.reshape(x, &[&[1], &shape[..]].concat())?;
+            (g.expand(x, &[&[n], &shape[..]].concat())?, largest)
+        }
+        10 => {
+            let mut ranges: Vec<(usize, usize)> = shape.iter().map(|&d| (0, d)).collect();
+            for &a in &axes {
+                let start = rng.next(shape[a] + 1);
+                ranges[a] = (start, start + rng.next(shape[a] - start + 1));
+            }
+            if rng.next(2) == 0 {
+                let pads: Vec<_> = shape.iter().map(|_| (rng.next(2), rng.next(2))).collect();
+                (g.pad(x, &pads)?, largest)
+            } else {
+                (g.shrink(x, &ranges)?, largest)
+            }
+        }
+        _ => (g.reshape(x, &[1, elements])?, largest),
+    }))
+}

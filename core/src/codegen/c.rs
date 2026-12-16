@@ -7,6 +7,7 @@ use crate::dtype::{DType, Scalar};
 use crate::graph::{BinaryOp, ReduceOp, UnaryOp};
 use crate::index::{flatten, Idx, InRange};
 use crate::lower::{Expr, ExprRef, LoopNest, LoopVar, NestBuf};
+use crate::scalar_ops::step_op;
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::rc::Rc;
@@ -97,17 +98,23 @@ fn literal(v: Scalar) -> String {
 }
 
 fn kernel(nest: &LoopNest, exact: bool) -> String {
-    // With a block, there is a running total for each of its positions.
-    let sizes: Vec<usize> = nest.block.iter().map(|l| l.size).collect();
+    // There is a running total for each position of the block, and for each lane.
+    let passes = nest.reduce.iter().flat_map(|r| &r.passes);
+    let lanes = passes.filter_map(|p| p.lanes.as_ref()).map(|l| l.size).max().unwrap_or(1);
+    let mut sizes: Vec<usize> = nest.block.iter().map(|l| l.size).collect();
+    sizes.push(lanes);
     let totals: usize = sizes.iter().product();
-    let acc = match nest.block[..] {
-        [] => "acc".to_string(),
-        _ => {
-            let at: Vec<Idx> = nest.block.iter().map(|l| Idx::var(l.id, l.size)).collect();
+    let acc = |lane: Idx| {
+        let mut at: Vec<Idx> = nest.block.iter().map(|l| Idx::var(l.id, l.size)).collect();
+        at.push(lane);
+        if totals == 1 {
+            "acc".to_string()
+        } else {
             format!("acc[{}]", flatten(&sizes, &at))
         }
     };
-    let mut p = Printer { text: String::new(), depth: 1, next: 0, acc, scopes: vec![HashMap::new()] };
+    let first = acc(Idx::constant(0));
+    let mut p = Printer { text: String::new(), depth: 1, next: 0, acc: first, scopes: vec![HashMap::new()] };
     // `restrict` promises that nothing else points at the output, so that stores cannot change inputs.
     // clang needs that to use vectors, but only believes it about arguments. Hence the two functions.
     let parameter = |(i, buf): (usize, &NestBuf)| match i {
@@ -120,7 +127,7 @@ fn kernel(nest: &LoopNest, exact: bool) -> String {
     if let Some(r) = &nest.reduce {
         let dtype = r.start.dtype();
         let (ty, start) = (c_type(dtype), literal(r.start));
-        if nest.block.is_empty() {
+        if totals == 1 {
             p.line(&format!("{ty} acc = {start};"));
         } else {
             p.line(&format!("{ty} acc[{totals}];"));
@@ -129,14 +136,23 @@ fn kernel(nest: &LoopNest, exact: bool) -> String {
         for pass in &r.passes {
             p.open_loops(&pass.loops);
             p.open_loops(&nest.block);
+            p.open_loops(pass.lanes.as_slice());
             p.scopes.push(HashMap::new());
-            let next = p.add_to_total(r.op, &pass.value, exact);
-            p.line(&format!("{} = {next};", p.acc));
+            let total = acc(pass.lanes.as_ref().map_or(Idx::constant(0), |l| Idx::var(l.id, l.size)));
+            let next = p.add_to_total(r.op, &total, &pass.value, exact);
+            p.line(&format!("{total} = {next};"));
             p.scopes.pop();
-            p.close(pass.loops.len() + nest.block.len());
+            p.close(pass.loops.len() + nest.block.len() + pass.lanes.iter().len());
         }
     }
     p.open_loops(&nest.block);
+    if let Some(r) = &nest.reduce {
+        for lane in 1..lanes {
+            let (first, other) = (p.acc.clone(), acc(Idx::constant(lane as i64)));
+            let sum = p.binary(step_op(r.op), r.start.dtype(), &first, &other);
+            p.line(&format!("{first} = {sum};"));
+        }
+    }
     let value = p.value(&nest.value);
     p.line(&format!("out[{}] = {value};", nest.store_at));
     p.close(nest.loops.len() + nest.block.len());
@@ -154,7 +170,7 @@ struct Printer {
     depth: usize,
     /// Number of the next variable.
     next: usize,
-    /// The running total of the kernel's reduce.
+    /// The result of the kernel's reduce.
     acc: String,
     /// The variable holding each value printed so far, one map for each pair of braces that limits
     /// where its variables can be used.
@@ -180,17 +196,18 @@ impl Printer {
         }
     }
 
-    /// The running total after `value` is added to it.
-    fn add_to_total(&mut self, op: ReduceOp, value: &ExprRef, exact: bool) -> String {
-        let (acc, dtype) = (self.acc.clone(), value.dtype());
+    /// The running total `acc` after `value` is added to it.
+    fn add_to_total(&mut self, op: ReduceOp, acc: &str, value: &ExprRef, exact: bool) -> String {
+        let dtype = value.dtype();
         match (op, &**value) {
             (ReduceOp::Sum, Expr::Binary(BinaryOp::Mul, a, b)) if !exact && dtype == DType::F32 => {
                 let (x, y) = (self.value(a), self.value(b));
                 format!("fmaf({x}, {y}, {acc})")
             }
-            (ReduceOp::Sum, _) => format!("{acc} + {}", self.value(value)),
-            (ReduceOp::Prod, _) => format!("{acc} * {}", self.value(value)),
-            (ReduceOp::Max, _) => format!("max_{}({acc}, {})", dtype.name(), self.value(value)),
+            _ => {
+                let x = self.value(value);
+                self.binary(step_op(op), dtype, acc, &x)
+            }
         }
     }
 

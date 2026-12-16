@@ -5,7 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from helpers import layer, run
+from helpers import DEVICES, layer, run
 
 sys.path.insert(0, str(Path(__file__).parents[2] / "benchmarks"))
 import mnist_step  # noqa: E402
@@ -43,3 +43,27 @@ def test_layers_that_do_not_fill_a_block(width, device):
         y = x @ w + b
         want = np.where(y > 0, y, 0.01 * y)
         np.testing.assert_allclose(run(layer, x, w, b, device=device), want, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("name, reference", [("ReduceSum", np.sum), ("ReduceMax", np.max), ("ReduceProd", np.prod)])
+def test_reduces_that_do_not_fill_the_lanes(name, reference, device):
+    """Neighbours are added up in 4 separate totals, and these sizes leave some over."""
+    for size in range(1, 14):
+        x = np.random.default_rng(size).uniform(0.5, 1.5, (5, size)).astype(np.float32)
+        got = run(lambda g, x: g.op(name, [x], [1]), x, device=device)
+        np.testing.assert_allclose(got, reference(x, axis=1, keepdims=True), rtol=1e-6)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_a_sum_of_negative_zeros_keeps_its_sign(device):
+    x = np.full((5, 11), -0.0, np.float32)
+    got = run(lambda g, x: g.op("ReduceSum", [x], [1]), x, device=device)
+    assert np.signbit(got).all()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_nan_wins_a_maximum_from_anywhere(device):
+    x = np.tile(np.arange(11, dtype=np.float32), (11, 1))
+    np.fill_diagonal(x, np.nan)
+    assert np.isnan(run(lambda g, x: g.op("ReduceMax", [x], [1]), x, device=device)).all()

@@ -100,9 +100,13 @@ pub struct ReduceNest {
 }
 
 /// Adds `value` to the running total at each position of `loops`.
+///
+/// `lanes` is one more small loop inside the block, whose positions each have their own total. These
+/// are added together once every pass is done. A pass without lanes adds to the first one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReducePass {
     pub loops: Vec<LoopVar>,
+    pub lanes: Option<LoopVar>,
     pub value: ExprRef,
 }
 
@@ -228,7 +232,11 @@ impl Lowering<'_> {
                 }
                 let value = self.expr(n.src[0], inner);
                 let start = reduce_start(*op, n.dtype, sizes.contains(&0));
-                self.reduce = Some(ReduceNest { op: *op, start, passes: vec![ReducePass { loops, value }] });
+                self.reduce = Some(ReduceNest {
+                    op: *op,
+                    start,
+                    passes: vec![ReducePass { loops, lanes: None, value }],
+                });
                 Expr::Acc(n.dtype)
             }
             Op::Gather { axis } => {

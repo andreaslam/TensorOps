@@ -6,7 +6,12 @@
 //! registers, and each row is read in order.
 //!
 //! Every output still adds up the same numbers in the same order, so the answers do not change.
+//!
+//! Sometimes neighbouring outputs read numbers far apart, as in `d @ w^T`, but the numbers inside one
+//! sum are neighbours. Then each sum is split into a few lanes: separate totals for every fourth number,
+//! added together at the end. That does change the order, so the rounding can differ.
 
+use crate::dtype::DType;
 use crate::index::Idx;
 use crate::lower::{expressions, Expr, ExprRef, LoopNest, LoopVar, ReduceNest, ReducePass};
 use std::collections::HashMap;
@@ -19,32 +24,87 @@ pub struct TileRules {
     pub rows: usize,
     /// How many neighbours within a row. A shorter row is cut by a half or a quarter of this.
     pub columns: usize,
+    /// How many rows and columns to compute at once when the sums are split into lanes.
+    pub square: usize,
+    pub lanes: usize,
+    /// Never add floats in another order.
+    pub exact: bool,
 }
 
 /// Cuts a kernel into blocks if that helps. What does not fill a block gets loops of its own, so the
 /// result is one or more nests that together store every output exactly once.
 pub fn tile(nest: LoopNest, rules: &TileRules) -> Vec<LoopNest> {
     let Some(loads) = blockable_loads(&nest) else { return vec![nest] };
-    // Vectors need neighbours: each load must stay put or move to the next element.
-    let neighbours = |l: &&LoopVar| {
-        let steps: Vec<_> = loads.iter().map(|at| at.step(l.id)).collect();
-        steps.contains(&Some(1)) && steps.iter().all(|s| matches!(s, Some(0 | 1)))
-    };
-    let longest = |loops: &mut dyn Iterator<Item = &LoopVar>| loops.max_by_key(|l| l.size).cloned();
-    let Some(column) = longest(&mut nest.loops.iter().filter(neighbours)) else { return vec![nest] };
     let widths = [rules.columns, rules.columns / 2, rules.columns / 4];
-    let Some(width) = widths.into_iter().find(|&w| w > 1 && w <= column.size) else { return vec![nest] };
-    let row = longest(&mut nest.loops.iter().filter(|l| l.id != column.id && l.size >= rules.rows));
-
-    let mut parts = match row {
-        Some(row) => cut(&nest, &row, rules.rows),
-        None => vec![nest.clone()],
+    let column = longest(nest.loops.iter().filter(|l| reads_neighbours(&loads, l)));
+    let width = column.and_then(|c| widths.into_iter().find(|&w| w > 1 && w <= c.size));
+    let (nest, cuts) = match (column, width) {
+        (Some(column), Some(width)) => {
+            let row = longest(nest.loops.iter().filter(|l| l.id != column.id && l.size >= rules.rows));
+            let cuts = row.map(|row| (row.clone(), rules.rows)).into_iter().chain([(column.clone(), width)]);
+            let cuts: Vec<_> = cuts.collect();
+            (nest, cuts)
+        }
+        _ => {
+            let Some(split) = split_into_lanes(&nest, &loads, rules) else { return vec![nest] };
+            let mut large: Vec<&LoopVar> = nest.loops.iter().filter(|l| l.size >= rules.square).collect();
+            large.sort_by_key(|l| std::cmp::Reverse(l.size));
+            let cuts = large.into_iter().take(2).map(|l| (l.clone(), rules.square)).collect();
+            (split, cuts)
+        }
     };
-    parts = parts.iter().flat_map(|part| cut(part, &column, width)).collect();
+    let mut parts = vec![nest.clone()];
+    for (axis, by) in cuts {
+        parts = parts.iter().flat_map(|part| cut(part, &axis, by)).collect();
+    }
     for (i, part) in parts.iter_mut().enumerate().skip(1) {
         part.name = format!("{}_{i}", nest.name);
     }
     parts
+}
+
+fn longest<'a>(loops: impl Iterator<Item = &'a LoopVar>) -> Option<&'a LoopVar> {
+    loops.max_by_key(|l| l.size)
+}
+
+/// Whether neighbours along this loop can be read as one vector: every load stays put or moves to the
+/// next element, and at least one moves.
+fn reads_neighbours(loads: &[Idx], l: &LoopVar) -> bool {
+    let steps: Vec<_> = loads.iter().map(|at| at.step(l.id)).collect();
+    steps.contains(&Some(1)) && steps.iter().all(|s| matches!(s, Some(0 | 1)))
+}
+
+/// Splits the innermost loop of the reduce into lanes, if that is allowed and helps.
+fn split_into_lanes(nest: &LoopNest, loads: &[Idx], rules: &TileRules) -> Option<LoopNest> {
+    let mut nest = nest.clone();
+    let reduce = nest.reduce.as_mut()?;
+    let [pass] = &reduce.passes[..] else { return None };
+    let inner = pass.loops.last()?.clone();
+    let whole = inner.size / rules.lanes;
+    // Even the largest of several floats depends on the order, when 0.0 and -0.0 tie.
+    let reordering_shows = rules.exact && reduce.start.dtype() == DType::F32;
+    if reordering_shows || whole == 0 || !reads_neighbours(loads, &inner) {
+        return None;
+    }
+    let pass_over = |id: u32, size: usize, at: Idx, lanes: Option<LoopVar>| {
+        let mut loops = pass.loops[..pass.loops.len() - 1].to_vec();
+        if size != 1 {
+            loops.push(LoopVar { id, size });
+        }
+        let mut change = Substitution { id: inner.id, at: &at, done: HashMap::new() };
+        ReducePass { loops, lanes, value: change.expr(&pass.value) }
+    };
+    let (outer, lane, rest) = (nest.next_var, nest.next_var + 1, nest.next_var + 2);
+    let at = Idx::var(outer, whole).scale(rules.lanes as i64).add(&Idx::var(lane, rules.lanes));
+    let mut passes = vec![pass_over(outer, whole, at, Some(LoopVar { id: lane, size: rules.lanes }))];
+    let done = whole * rules.lanes;
+    if done < inner.size {
+        let at = Idx::var(rest, inner.size - done).add(&Idx::constant(done as i64));
+        passes.push(pass_over(rest, inner.size - done, at, None));
+    }
+    reduce.passes = passes;
+    nest.next_var += 3;
+    Some(nest)
 }
 
 /// The index of every load inside the reduce, if the reduce can run in blocks.
@@ -86,11 +146,7 @@ fn replace(nest: &LoopNest, id: u32, new: LoopVar, at: &Idx) -> LoopNest {
     let reduce = nest.reduce.as_ref().map(|r| ReduceNest {
         op: r.op,
         start: r.start,
-        passes: r
-            .passes
-            .iter()
-            .map(|p| ReducePass { loops: p.loops.clone(), value: change.expr(&p.value) })
-            .collect(),
+        passes: r.passes.iter().map(|p| ReducePass { value: change.expr(&p.value), ..p.clone() }).collect(),
     });
     LoopNest {
         name: nest.name.clone(),
@@ -150,13 +206,12 @@ impl Substitution<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dtype::DType;
     use crate::graph::{BinaryOp, Graph, NodeId, ReduceOp};
     use crate::lower::lower;
     use crate::schedule::schedule;
     use crate::testing::{layer, matmul};
 
-    const RULES: TileRules = TileRules { rows: 4, columns: 16 };
+    const RULES: TileRules = TileRules { rows: 4, columns: 16, square: 4, lanes: 4, exact: false };
 
     /// The loops of the one kernel that computes `target`, tiled.
     fn tiled(g: &Graph, target: NodeId, rules: &TileRules) -> Vec<LoopNest> {
@@ -231,6 +286,45 @@ mod tests {
         assert_eq!(nests.len(), 1);
         assert_eq!(nests[0].bufs.len(), 4);
         assert_eq!(stores(&nests, 8 * 32), vec![1; 8 * 32]);
+    }
+
+    /// `d @ w^T`, whose neighbouring outputs read numbers far apart.
+    fn turned(dtype: DType, rows: usize, inner: usize, columns: usize, rules: &TileRules) -> Vec<LoopNest> {
+        let mut g = Graph::new();
+        let d = g.buffer(&[rows, inner], dtype).unwrap();
+        let w = g.buffer(&[columns, inner], dtype).unwrap();
+        let w = g.permute(w, &[1, 0]).unwrap();
+        let y = matmul(&mut g, d, w).unwrap();
+        tiled(&g, y, rules)
+    }
+
+    fn lanes(nest: &LoopNest) -> Vec<usize> {
+        nest.reduce.iter().flat_map(|r| &r.passes).map(|p| p.lanes.as_ref().map_or(1, |l| l.size)).collect()
+    }
+
+    #[test]
+    fn sums_over_neighbours_are_split_into_lanes() {
+        let nests = turned(DType::F32, 1024, 256, 256, &RULES);
+        assert_eq!(nests.len(), 1);
+        assert_eq!(sizes(&nests[0].loops), [256, 64]);
+        assert_eq!(sizes(&nests[0].block), [4, 4]);
+        assert_eq!(lanes(&nests[0]), [4]);
+        assert_eq!(sizes(&nests[0].reduce.as_ref().unwrap().passes[0].loops), [64]);
+    }
+
+    #[test]
+    fn what_does_not_fill_the_lanes_gets_a_second_pass() {
+        let nests = turned(DType::F32, 8, 10, 8, &RULES);
+        assert_eq!(lanes(&nests[0]), [4, 1]);
+        let passes = &nests[0].reduce.as_ref().unwrap().passes;
+        assert_eq!([sizes(&passes[0].loops), sizes(&passes[1].loops)], [[2], [2]]);
+    }
+
+    #[test]
+    fn exact_mode_never_reorders_floats() {
+        let exact = TileRules { exact: true, ..RULES };
+        assert_eq!(lanes(&turned(DType::F32, 8, 8, 8, &exact)[0]), [1]);
+        assert_eq!(lanes(&turned(DType::I32, 8, 8, 8, &exact)[0]), [4]);
     }
 
     #[test]
