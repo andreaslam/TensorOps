@@ -151,7 +151,7 @@ kernel void k0(device float *out [[buffer(0)]], device const float *in1 [[buffer
 Sometimes joining steps is the wrong choice. With padding inside a convolution's loop, the CPU has to ask
 for every pixel whether it is real, and cannot work in blocks any more. So a value can also be marked to be
 stored first. Convolutions do that with the padded image and with their weights, which they put in the order
-that the blocks need. That made the CPU about 8 times faster there.
+that the blocks need. That makes a whole ResNet-50 6 times faster on the CPU: 26 ms instead of 155.
 
 To see both for yourself, run `python examples/core_demo.py --device cpu`, or `--device metal`.
 

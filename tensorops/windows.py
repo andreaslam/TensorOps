@@ -117,6 +117,13 @@ def convolve_ordered(x: Node, weights: Node, bias: Node | None, stride, pads, di
     return apply("Add", total, apply("Expand", bias, arg=total.shape))
 
 
+def check_pool(window, dilation, pads) -> None:
+    """Padding of more than half a window is refused, as in PyTorch. With much more, some windows would hold
+    nothing but padding, and have no largest pixel."""
+    if any(2 * max(p) > r for p, r in zip(pads, span(window, dilation))):
+        raise ShapeError(f"padding {pads} is more than half of the window {tuple(window)}")
+
+
 def _pool(op: str, x: Node, window, stride, dilation) -> Node:
     seen = windows(x, window, stride, dilation)
     n = len(window)

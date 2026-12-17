@@ -190,3 +190,22 @@ def test_long_models_are_cut_between_operators(monkeypatch):
     same(model(x).values, want)
     assert len(kernels) > 2
     assert sum(kernels) <= whole + 2 * len(kernels)
+
+
+def test_results_do_not_keep_the_images():
+    weights = {"w": normal(4, 3, 3, 3), "c": normal(2)}
+    nodes = [("Conv", "x w", "y", {"pads": [1] * 4}), ("Identity", "c", "z"), ("Identity", "x", "same")]
+    x = normal(1, 3, 8, 8)
+    model = import_onnx(make(nodes, {"x": x}, ["y", "z", "same"], weights))
+    for got, want in zip(model(x), (None, weights["c"], x)):
+        assert got.node.src == () and got.node.array is not None
+        assert got.device is model.device
+        if want is not None:
+            np.testing.assert_array_equal(got.values, want)
+
+
+@pytest.mark.parametrize("kind", ["MaxPool", "AveragePool"])
+def test_a_pool_window_of_only_padding_raises(kind):
+    for pads in ([2, 0, 0, 0], [0, 0, 0, 2]):
+        with pytest.raises(ShapeError, match=f"{kind}: .*padding"):
+            ours([(kind, "x", "y", {"kernel_shape": [2, 2], "pads": pads})], {"x": normal(1, 1, 4, 4)})

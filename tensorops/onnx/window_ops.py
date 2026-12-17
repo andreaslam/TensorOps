@@ -44,6 +44,14 @@ def settings(call, x: Node, window) -> dict:
     return {"stride": stride, "dilation": dilation, "pads": tuple(pads), "extra": tuple(extra)}
 
 
+def pool_settings(call, x: Node, window) -> dict:
+    how = settings(call, x, window)
+    if any(max(p) >= r for p, r in zip(how["pads"], windows.span(window, how["dilation"]))):
+        # Some windows would hold nothing but padding, and have no largest pixel and no average.
+        raise ShapeError(f"padding {how['pads']} is as large as the window {tuple(window)}")
+    return how
+
+
 @operator("Conv", since=11)
 def conv(call, x, weights, bias=None):
     window, groups = weights.shape[2:], call.get("group", 1)
@@ -60,7 +68,7 @@ def max_pool(call, x):
     if call.outputs > 1:
         raise call.unsupported("positions as a second output")
     window = tuple(call.get("kernel_shape"))
-    how = settings(call, x, window)
+    how = pool_settings(call, x, window)
     pads = tuple((before, after + e) for (before, after), e in zip(how["pads"], how["extra"]))
     return windows.max_pool(x, window, how["stride"], pads, how["dilation"])
 
@@ -69,7 +77,7 @@ def max_pool(call, x):
 def average_pool(call, x):
     window = tuple(call.get("kernel_shape"))
     return windows.average_pool(
-        x, window, **settings(call, x, window), count_padding=bool(call.get("count_include_pad", 0))
+        x, window, **pool_settings(call, x, window), count_padding=bool(call.get("count_include_pad", 0))
     )
 
 

@@ -67,7 +67,8 @@ class OnnxModel:
                 lazy.realise([node for node in needed if node is not None])
         outputs = [values[name] for name in self.output_names]
         lazy.realise(outputs)
-        outputs = [Tensor._of(node, self.device) for node in outputs]
+        # Without how they were computed: otherwise each result would keep all images of its call in memory.
+        outputs = [Tensor._of(lazy.moved(node, self.device.value), self.device) for node in outputs]
         return outputs[0] if len(outputs) == 1 else outputs
 
     def _by_name(self, inputs) -> dict:

@@ -864,10 +864,13 @@ class WindowOP(OP):
         self.settings = {}
         axes = max(len(parents[0].shape) - 2, 0)
         for name, value in settings.items():
-            each = (value,) * axes if isinstance(value, (int, np.integer)) else tuple(value)
+            each = tuple(value) if isinstance(value, (tuple, list)) else (value,) * axes
             least = 0 if name == "padding" else 1
-            if len(each) != axes or any(v < least for v in each):
-                raise ValueError(f"{type(self).__name__}: {name} must be {axes} numbers from {least}, not {value}")
+            whole = all(isinstance(v, (int, np.integer)) for v in each)
+            if len(each) != axes or not whole or any(v < least for v in each):
+                raise ValueError(
+                    f"{type(self).__name__}: {name} must be {axes} whole numbers from {least}, not {value!r}"
+                )
             self.settings[name] = tuple(int(v) for v in each)
         super().__init__(*parents)
 
@@ -901,6 +904,7 @@ class MaxPool(WindowOP):
         super().__init__(x, window=size, stride=stride, padding=padding, dilation=dilation)
 
     def look(self, x, **settings):
+        windows.check_pool(settings["window"], settings["dilation"], settings["pads"])
         return windows.max_pool(x, **settings)
 
 
@@ -912,6 +916,7 @@ class AveragePool(WindowOP):
 
     def look(self, x, **settings):
         dilation = (1,) * len(settings["window"])
+        windows.check_pool(settings["window"], dilation, settings["pads"])
         return windows.average_pool(x, dilation=dilation, count_padding=True, **settings)
 
 

@@ -132,3 +132,17 @@ def test_padded_conv_runs_in_blocks(monkeypatch):
 
 def test_runs_on_the_default_device():
     assert Conv(Tensor(normal(1, 1, 4, 4)), Tensor(normal(1, 1, 3, 3))).device == default()
+
+
+@pytest.mark.parametrize("pool", [MaxPool, AveragePool])
+def test_pool_padding_above_half_the_window_raises(pool):
+    with pytest.raises(ShapeError, match=f"{pool.__name__}: .*padding"):
+        pool(Tensor(normal(1, 1, 8, 8)), 3, 1, 2)
+    with pytest.raises(RuntimeError):  # The same rule as in PyTorch.
+        F.max_pool2d(torch.zeros(1, 1, 8, 8), 3, 1, 2)
+
+
+@pytest.mark.parametrize("stride", [1.5, (1.5, 1.5), (1, 1.5), "2"])
+def test_settings_must_be_whole_numbers(stride):
+    with pytest.raises(ValueError, match="Conv: stride"):
+        Conv(Tensor(normal(1, 1, 8, 8)), Tensor(normal(1, 1, 3, 3)), stride=stride)
