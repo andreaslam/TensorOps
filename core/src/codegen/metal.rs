@@ -75,11 +75,12 @@ pub fn grid(nest: &LoopNest) -> [usize; 3] {
 }
 
 /// Whether every position, and every step on the way to it, fits in 32 bits. GPUs compute with those
-/// much faster: it halves the time of an MNIST step.
+/// much faster: it halves the time of an MNIST step. The counters of a team go up to `team` too far.
 fn fits_i32(nest: &LoopNest) -> bool {
     let passes = nest.reduce.iter().flat_map(|r| &r.passes);
     let loops = passes.clone().flat_map(|p| &p.loops).chain(&nest.loops);
-    let mut largest = loops.map(|l| l.size as i64).max().unwrap_or(1).max(nest.store_at.magnitude());
+    let mut largest =
+        loops.map(|l| (l.size + nest.team) as i64).max().unwrap_or(1).max(nest.store_at.magnitude());
     for e in expressions(passes.map(|p| &p.value).chain([&nest.value])) {
         largest = largest.max(match &**e {
             Expr::Index(at, _) | Expr::Load { at, .. } => at.magnitude(),
@@ -142,6 +143,12 @@ impl Language for Metal {
 
     fn stop(&self, code: i32) -> String {
         format!("{{ atomic_store_explicit(error, {code}, memory_order_relaxed); return; }}")
+    }
+
+    /// Otherwise Apple's compiler gets about one in 7,000 random programs with padding wrong: some values
+    /// become 0. With only the check guarded, it is one in 200,000. Seen on macOS 27.2 with an M5 Pro.
+    fn guards_checks(&self) -> bool {
+        true
     }
 
     /// Only unsigned integers are sure to wrap.
@@ -346,6 +353,22 @@ mod tests {
         };
         assert_eq!(index_type(&[70_000, 70_000]), "long");
         assert_eq!(index_type(&[1_000, 1_000]), "int");
+    }
+
+    /// The counter goes past the end by up to a whole team before the loop stops.
+    #[test]
+    fn counters_of_teams_do_not_overflow() {
+        let counter = |size: usize| {
+            let mut g = Graph::new();
+            let x = g.buffer(&[size], DType::F32).unwrap();
+            let y = g.reduce(ReduceOp::Sum, x, &[0]).unwrap();
+            let mut nests = nests(&g, y);
+            nests[0].team = 256;
+            let s = metal_source(&nests, false);
+            s.split("for (").nth(1).unwrap().split(' ').next().unwrap().to_string()
+        };
+        assert_eq!(counter(i32::MAX as usize), "long");
+        assert_eq!(counter(i32::MAX as usize - 256), "int");
     }
 
     #[test]

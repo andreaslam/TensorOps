@@ -94,8 +94,8 @@ impl MetalDevice {
         })
     }
 
-    /// The connection to the GPU belongs to the process that made it. macOS ends a forked child that uses
-    /// the one of its parent, so give an error instead.
+    /// The first process to call this is the only one that may use Metal. A forked child cannot: macOS ends
+    /// it if it uses its parent's connection to the GPU, and does not let it compile Metal code either.
     pub fn check_process() -> Result<()> {
         static OWNER: OnceLock<u32> = OnceLock::new();
         let me = std::process::id();
@@ -152,6 +152,12 @@ impl MetalDevice {
             .newComputePipelineStateWithFunction_error(&function)
             .map_err(|e| Error::Runtime(format!("cannot prepare kernel {name}: {}", message(&e))))?;
         let [width, height, depth] = grid(nest);
+        // Metal counts threads with 32 bits, and would leave out the rest without an error.
+        if let Some(n) = [width, height, depth].into_iter().find(|&n| n > u32::MAX as usize) {
+            return Err(Error::Runtime(format!(
+                "a loop over {n} elements is too long for Metal; use the CPU"
+            )));
+        }
         let most = pipeline.maxTotalThreadsPerThreadgroup();
         let group = if nest.team > 1 {
             MTLSize { width: nest.team, height: 1, depth: 1 }
@@ -482,5 +488,24 @@ mod tests {
         index[2600] = 5;
         let r = run(&gpu(), &g, &[y], &[HostTensor::f32s(&[5], &[1.0; 5]), i64s(&index)]);
         assert!(matches!(&r, Err(Error::Runtime(m)) if m.contains("out of range")), "{r:?}");
+    }
+
+    #[test]
+    #[ignore = "needs a Metal GPU"]
+    fn more_threads_than_metal_can_count_is_an_error() {
+        let d = gpu();
+        for (size, fits) in [(1 << 32, false), ((1 << 32) - 1, true)] {
+            let mut g = Graph::new();
+            let [a, b] = [(); 2].map(|_| {
+                let one = g.buffer(&[1], DType::Bool).unwrap();
+                g.expand(one, &[size]).unwrap()
+            });
+            let y = g.binary(BinaryOp::Xor, a, b).unwrap();
+            let r = Program::compile(&d, &mut g, &[y], &Options { fuse: true, debug: 0 }).map(|_| ());
+            match r {
+                Ok(()) => assert!(fits, "{size}"),
+                Err(e) => assert!(!fits && e.to_string().contains("4294967296"), "{size}: {e}"),
+            }
+        }
     }
 }

@@ -5,7 +5,7 @@
 //! `-- --include-ignored` for the GPU.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tensorops_core::device::cpu::{CpuConfig, CpuDevice};
 use tensorops_core::device::Device;
 use tensorops_core::dtype::Scalar;
@@ -138,7 +138,7 @@ fn on_the_cpu(make: fn(&mut Rng) -> Example, exact: bool) {
 mod metal {
     use super::*;
     use tensorops_core::device::metal::MetalDevice;
-    use tensorops_core::testing::{rounding_can_jump, without_tiny_numbers};
+    use tensorops_core::testing::{makes_tiny_numbers, rounding_can_jump, without_tiny_numbers};
 
     fn on_the_gpu(make: fn(&mut Rng) -> Example, exact: bool, same: Same) {
         let gpu = || MetalDevice::new(exact).expect("these tests need a Metal GPU");
@@ -151,7 +151,8 @@ mod metal {
         let make = |rng: &mut Rng| loop {
             // Metal cannot tell those numbers from 0.
             let example = without_tiny_numbers(random_graph(rng));
-            if !rounding_can_jump(&example.0, &example.1) {
+            let (g, targets, inputs) = &example;
+            if !rounding_can_jump(g, targets) && !makes_tiny_numbers(g, targets, inputs) {
                 return example;
             }
         };
@@ -185,7 +186,10 @@ where
     D::Executable: Send,
 {
     let seeds = seeds();
-    let next = AtomicU64::new(1);
+    // Graphs that the GPU once got wrong, and then the first ones.
+    let old_bugs = [7025, 8522, 9808].into_iter().filter(|&seed| seed > seeds);
+    let todo: Vec<u64> = old_bugs.chain(1..=seeds).collect();
+    let next = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     std::thread::scope(|s| {
         let work = || {
@@ -193,10 +197,9 @@ where
             let dev = new_device();
             let mut failures = vec![];
             loop {
-                let seed = next.fetch_add(1, Ordering::Relaxed);
-                if seed > seeds {
+                let Some(&seed) = todo.get(next.fetch_add(1, Ordering::Relaxed)) else {
                     return failures;
-                }
+                };
                 failures.extend(check(&dev, seed, make, same).err());
             }
         };
@@ -208,7 +211,7 @@ where
 fn report(failures: Vec<String>) {
     // The shortest report is the easiest to understand.
     if let Some(smallest) = failures.iter().min_by_key(|f| f.len()) {
-        panic!("{} of {} graphs are wrong. The simplest:\n{smallest}", failures.len(), seeds());
+        panic!("{} graphs are wrong. The simplest:\n{smallest}", failures.len());
     }
 }
 

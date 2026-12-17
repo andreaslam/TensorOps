@@ -3,7 +3,7 @@
 use super::{BufferId, Device};
 use crate::dtype::{DType, Scalar};
 use crate::error::{Error, Result};
-use crate::graph::{BinaryOp, Graph, NodeId, Op};
+use crate::graph::{BinaryOp, Graph, NodeId, Op, ReduceOp};
 use crate::interp::{eval, HostTensor};
 use crate::lower::lower;
 use crate::scalar_ops;
@@ -30,6 +30,8 @@ macro_rules! device_checks {
         device_checks!(@one gather_out_of_range, $make $(, $attr)?);
         device_checks!(@one division_by_zero, $make $(, $attr)?);
         device_checks!(@one gather_inside_padding_is_not_checked, $make $(, $attr)?);
+        device_checks!(@one sums_over_padding, $make $(, $attr)?);
+        device_checks!(@one one_row_of_padding, $make $(, $attr)?);
         device_checks!(@one forty_doublings, $make $(, $attr)?);
         device_checks!(@one reading_or_writing_the_wrong_size, $make $(, $attr)?);
         device_checks!(@one running_with_the_wrong_buffers, $make $(, $attr)?);
@@ -252,4 +254,48 @@ pub fn impossible_allocation(d: &impl Device) {
     assert!(d.alloc(usize::MAX).is_err());
     let empty = d.alloc(0).unwrap();
     d.read(empty, &mut []).unwrap();
+}
+
+/// Apple's compiler got these wrong until range checks, and positions behind them, became `volatile`.
+pub fn sums_over_padding(d: &impl Device) {
+    for (rows, padding) in [(1, (2, 2)), (3, (1, 0)), (200, (40, 60))] {
+        let mut g = Graph::new();
+        let b = g.buffer(&[rows, 5], DType::F32).unwrap();
+        let padded = g.pad(b, &[padding, (0, 0)]).unwrap();
+        let size = (rows + padding.0 + padding.1) * 5;
+        let mut power = g.reshape(padded, &[size]).unwrap();
+        let mut sums = vec![];
+        for _ in 0..3 {
+            sums.push(g.reduce(ReduceOp::Sum, power, &[0]).unwrap());
+            power = g.binary(BinaryOp::Mul, power, power).unwrap();
+        }
+        let data: Vec<_> = (0..rows * 5).map(|i| Scalar::F32([4.0, 6.0, 6.0, 3.0, 8.0][i % 5])).collect();
+        let x = HostTensor { dtype: DType::F32, shape: vec![rows, 5], data };
+        for &y in &sums {
+            let want = eval(&g, &[y], &HashMap::from([(0, x.clone())])).unwrap().outputs;
+            assert_eq!(
+                run(d, &g, &[y], std::slice::from_ref(&x)).unwrap(),
+                want,
+                "{rows} rows, padded by {padding:?}"
+            );
+        }
+    }
+}
+
+/// Apple's compiler read only zeros from row 0.
+pub fn one_row_of_padding(d: &impl Device) {
+    let mut g = Graph::new();
+    let x = g.buffer(&[4, 5, 2], DType::F32).unwrap();
+    let at = g.buffer(&[], DType::I32).unwrap();
+    let rows = g.stride(x, &[3, -1, 1]).unwrap();
+    let padded = g.pad(rows, &[(0, 0), (2, 2), (2, 2)]).unwrap();
+    let y = g.gather(padded, 0, at).unwrap();
+    let values: Vec<f32> = (1..=40).map(|i| i as f32).collect();
+    for row in [0, 1] {
+        let at = HostTensor { dtype: DType::I32, shape: vec![], data: vec![Scalar::I32(row)] };
+        let inputs = [HostTensor::f32s(&[4, 5, 2], &values), at];
+        let named = HashMap::from([(0, inputs[0].clone()), (1, inputs[1].clone())]);
+        let want = eval(&g, &[y], &named).unwrap().outputs;
+        assert_eq!(run(d, &g, &[y], &inputs).unwrap(), want, "row {row}");
+    }
 }

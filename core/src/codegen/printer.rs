@@ -29,6 +29,11 @@ pub trait Language {
     /// Ends the kernel and reports `code`.
     fn stop(&self, code: i32) -> String;
 
+    /// Whether a range check, and every position read behind it, goes through a `volatile` variable.
+    fn guards_checks(&self) -> bool {
+        false
+    }
+
     /// `+` or `*`. Integers wrap on overflow.
     fn arithmetic(&self, sign: char, _dtype: DType, x: &str, y: &str) -> String {
         format!("{x} {sign} {y}")
@@ -57,6 +62,8 @@ pub struct Printer<'a> {
     language: &'a dyn Language,
     pub text: String,
     depth: usize,
+    /// How many range checks we are behind.
+    checks: usize,
     /// Number of the next variable.
     next: usize,
     /// The result of the kernel's reduce.
@@ -69,7 +76,15 @@ pub struct Printer<'a> {
 impl<'a> Printer<'a> {
     /// `acc` is the name of the reduce's result.
     pub fn new(language: &'a dyn Language, acc: String) -> Printer<'a> {
-        Printer { language, text: String::new(), depth: 1, next: 0, acc, scopes: vec![HashMap::new()] }
+        Printer {
+            language,
+            text: String::new(),
+            depth: 1,
+            checks: 0,
+            next: 0,
+            acc,
+            scopes: vec![HashMap::new()],
+        }
     }
 
     /// Opens the braces that the variables of `value` live in, until `pop_scope`.
@@ -129,6 +144,13 @@ impl<'a> Printer<'a> {
         format!("t{}", self.next - 1)
     }
 
+    /// Puts a value in a variable that the compiler must not reason about. Returns its name.
+    fn guarded(&mut self, ty: &str, value: &str) -> String {
+        let name = self.new_name();
+        self.line(&format!("volatile {ty} {name} = {value};"));
+        name
+    }
+
     /// Prints whatever is needed to compute `e`, and returns the variable or constant holding it.
     pub fn value(&mut self, e: &ExprRef) -> String {
         let key = Rc::as_ptr(e);
@@ -140,6 +162,10 @@ impl<'a> Printer<'a> {
             Expr::Const(v) => return self.language.literal(*v),
             Expr::Acc(_) => return self.acc.clone(),
             Expr::Index(at, _) => format!("({ty})({at})"),
+            Expr::Load { buf, at, .. } if self.checks > 0 && self.language.guards_checks() => {
+                let at = self.guarded(self.language.index_type(), &at.to_string());
+                format!("in{buf}[{at}]")
+            }
             Expr::Load { buf, at, .. } => format!("in{buf}[{at}]"),
             Expr::Cast(to, a) => {
                 let x = self.value(a);
@@ -166,13 +192,18 @@ impl<'a> Printer<'a> {
             Expr::Gate { valid, value } => {
                 let name = self.new_name();
                 self.line(&format!("{ty} {name} = 0;"));
-                let checks: Vec<String> = valid.iter().map(check).collect();
-                self.line(&format!("if ({}) {{", checks.join(" && ")));
+                let mut checks = valid.iter().map(check).collect::<Vec<_>>().join(" && ");
+                if self.language.guards_checks() {
+                    checks = self.guarded("bool", &checks);
+                }
+                self.line(&format!("if ({checks}) {{"));
                 self.depth += 1;
+                self.checks += 1;
                 self.scopes.push(HashMap::new());
                 let x = self.value(value);
                 self.line(&format!("{name} = {x};"));
                 self.scopes.pop();
+                self.checks -= 1;
                 self.close(1);
                 return self.remember(key, name);
             }

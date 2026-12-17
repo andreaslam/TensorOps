@@ -4,7 +4,7 @@ use crate::autograd::grad;
 use crate::dtype::{DType, Scalar};
 use crate::error::{Error, Result};
 use crate::graph::{BinaryOp, Graph, Node, NodeId, Op, ReduceOp, UnaryOp};
-use crate::interp::HostTensor;
+use crate::interp::{eval, HostTensor};
 use std::collections::{HashMap, HashSet};
 
 /// `a @ b` for two matrices: stretch both to `[rows, cols, inner]`, multiply, then sum over `inner`.
@@ -298,8 +298,9 @@ impl Builder<'_> {
 /// Every result of `random_whole_number_graph` stays below this, so that `f32` holds it exactly.
 const EXACT: f64 = (1 << 24) as f64;
 
-/// Whether a tiny rounding error could change an answer completely: a result of `exp`, `log` or `sin`,
-/// which devices round differently, reaches a step that jumps, such as a cast to a whole number.
+/// Whether a tiny rounding error could change an answer a lot: a result of `exp`, `log` or `sin`, which
+/// devices round differently, reaches a step that jumps, such as a cast to a whole number. Or one that
+/// makes the error larger: 1096.6332 and 1096.6333 have a clearly different `sin`.
 pub fn rounding_can_jump(g: &Graph, targets: &[NodeId]) -> bool {
     let mut rounded = HashSet::new();
     for id in g.topo(targets) {
@@ -307,7 +308,7 @@ pub fn rounding_can_jump(g: &Graph, targets: &[NodeId]) -> bool {
         let from_rounded = node.src.iter().any(|s| rounded.contains(s));
         let jumps = match node.op {
             Op::Cast => node.dtype != DType::F32,
-            Op::Unary(UnaryOp::Trunc) => true,
+            Op::Unary(UnaryOp::Trunc | UnaryOp::Sin | UnaryOp::Exp) => true,
             Op::Binary(BinaryOp::Lt | BinaryOp::Ne) => true,
             _ => false,
         };
@@ -319,6 +320,25 @@ pub fn rounding_can_jump(g: &Graph, targets: &[NodeId]) -> bool {
         }
     }
     false
+}
+
+/// Whether a step has a result that is too small for `f32` to hold exactly, which some devices turn into 0.
+/// Dividing by it, or multiplying it by inf, then gives a completely different answer.
+pub fn makes_tiny_numbers(g: &Graph, targets: &[NodeId], inputs: &HashMap<u32, HostTensor>) -> bool {
+    let tiny = |v: &Scalar| matches!(v, Scalar::F32(v) if v.is_subnormal());
+    let steps = g.topo(targets);
+    let Ok(results) = eval(g, &steps, inputs) else { return false };
+    let values: HashMap<_, _> = steps.iter().zip(&results.outputs).collect();
+    // A long product can be tiny on the way to its result.
+    let shrinks = |id: &NodeId| {
+        let small = |v: &Scalar| match v {
+            Scalar::F32(v) if *v != 0.0 && v.abs() < 1.0 => v.abs() as f64,
+            _ => 1.0,
+        };
+        let smallest = || values[&g.node(*id).src[0]].data.iter().map(small).product::<f64>();
+        matches!(g.node(*id).op, Op::Reduce(ReduceOp::Prod, _)) && smallest() < f32::MIN_POSITIVE as f64
+    };
+    results.outputs.iter().flat_map(|t| &t.data).any(tiny) || steps.iter().any(shrinks)
 }
 
 /// Replaces numbers that are too small for `f32` to hold exactly, which some devices turn into 0.
