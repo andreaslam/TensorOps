@@ -1,9 +1,14 @@
 //! What a device must do: hold memory, compile loop nests, and run them. Nothing here knows about
 //! individual operations, so adding an operation never means touching a device.
 
+#[cfg(test)]
+mod checks;
 pub mod cpu;
+#[cfg(target_os = "macos")]
+pub mod metal;
 
-use crate::error::Result;
+use crate::codegen::printer::{BAD_INDEX, DIVIDED_BY_ZERO};
+use crate::error::{Error, Result};
 use crate::lower::LoopNest;
 
 /// A handle to a piece of device memory.
@@ -36,4 +41,13 @@ pub trait Device {
     /// Runs every kernel in order. `buffers` is indexed by `NestBuf::slot`, and each buffer must be
     /// as large as the graph says it is.
     fn run(&self, exe: &Self::Executable, buffers: &[BufferId]) -> Result<()>;
+}
+
+/// What to tell the user when a kernel reports something other than 0.
+fn kernel_error(code: i32, kernel: &str) -> Error {
+    Error::Runtime(match code {
+        BAD_INDEX => format!("Gather: an index is out of range, in kernel {kernel}"),
+        DIVIDED_BY_ZERO => format!("integer division by zero, in kernel {kernel}"),
+        _ => format!("kernel {kernel} returned unknown code {code}"),
+    })
 }

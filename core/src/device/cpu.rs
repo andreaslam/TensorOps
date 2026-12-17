@@ -3,8 +3,7 @@
 //! Compiled programs are kept on disk, so only the first run of a new program waits for clang.
 
 use crate::codegen::c::c_source;
-use crate::codegen::printer::{BAD_INDEX, DIVIDED_BY_ZERO};
-use crate::device::{BufferId, Device};
+use crate::device::{kernel_error, BufferId, Device};
 use crate::error::{Error, Result};
 use crate::lower::LoopNest;
 use crate::threads::Pool;
@@ -341,13 +340,7 @@ impl Device for CpuDevice {
             };
             match code {
                 0 => {}
-                BAD_INDEX => {
-                    return Err(Error::Runtime(format!("Gather: an index is out of range, in kernel {name}")))
-                }
-                DIVIDED_BY_ZERO => {
-                    return Err(Error::Runtime(format!("integer division by zero, in kernel {name}")))
-                }
-                code => return Err(Error::Runtime(format!("kernel {name} returned unknown code {code}"))),
+                code => return Err(kernel_error(code, name)),
             }
         }
         Ok(())
@@ -368,14 +361,7 @@ fn find(buffers: &HashMap<u64, Memory>, id: BufferId, bytes: Option<usize>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dtype::{DType, Scalar};
-    use crate::graph::{BinaryOp, Graph, NodeId, Op};
-    use crate::interp::{eval, HostTensor};
-    use crate::lower::lower;
-    use crate::scalar_ops;
-    use crate::schedule::schedule;
-    use crate::testing::layer;
-    use std::collections::HashMap;
+    use crate::device::checks::{self, device_checks, run, small_layer};
     use std::os::unix::fs::PermissionsExt;
 
     /// An empty folder that is deleted at the end of the test.
@@ -419,256 +405,39 @@ mod tests {
         }
     }
 
-    /// Runs a graph. `inputs[i]` fills buffer slot `i`.
-    fn run(d: &CpuDevice, g: &Graph, targets: &[NodeId], inputs: &[HostTensor]) -> Result<Vec<HostTensor>> {
-        let s = schedule(g, targets, true)?;
-        let is_buffer = |n: NodeId| matches!(g.node(n).op, Op::Buffer { .. });
-        // Inputs first, then one slot per kernel.
-        let slot_of = |n: NodeId| match g.node(n).op {
-            Op::Buffer { slot } => slot as usize,
-            _ => inputs.len() + s.kernels.iter().position(|k| k.root == n).unwrap(),
-        };
-        let nests: Vec<_> = (0..s.kernels.len())
-            .map(|i| lower(g, &s.kernels[i], &format!("k{i}"), inputs.len() + i, &slot_of))
-            .collect();
-        let exe = d.compile(&nests)?;
-        let mut buffers = vec![];
-        for t in inputs {
-            let bytes = t.to_bytes();
-            buffers.push(d.alloc(bytes.len())?);
-            d.write(*buffers.last().unwrap(), &bytes)?;
-        }
-        let bytes_of = |n: NodeId| g.node(n).shape.iter().product::<usize>() * g.node(n).dtype.size();
-        for k in &s.kernels {
-            buffers.push(d.alloc(bytes_of(k.root))?);
-        }
-        d.run(&exe, &buffers)?;
-        let outputs = s.outputs.iter().map(|&n| {
-            assert!(!is_buffer(n), "these tests do not copy plain buffers");
-            let mut bytes = vec![0; bytes_of(n)];
-            d.read(buffers[slot_of(n)], &mut bytes)?;
-            HostTensor::from_bytes(g.node(n).dtype, &g.node(n).shape, &bytes)
-        });
-        outputs.collect()
+    fn device(test: &str) -> (CpuDevice, TempDir) {
+        let dir = TempDir::new(test);
+        (dir.device(), dir)
     }
 
-    fn list(data: Vec<Scalar>) -> HostTensor {
-        HostTensor { dtype: data[0].dtype(), shape: vec![data.len()], data }
-    }
-
-    fn same(a: Scalar, b: Scalar) -> bool {
-        let nan = |v| matches!(v, Scalar::F32(v) if v.is_nan());
-        a == b || (nan(a) && nan(b) && a.dtype() == b.dtype())
-    }
-
-    fn small_layer() -> (Graph, NodeId, Vec<HostTensor>) {
-        let mut g = Graph::new();
-        let shapes: [&[usize]; 3] = [&[3, 5], &[5, 4], &[4]];
-        let ids = shapes.map(|s| g.buffer(s, DType::F32).unwrap());
-        let y = layer(&mut g, ids[0], ids[1], ids[2]).unwrap();
-        let data = shapes.map(|s| {
-            let values: Vec<f32> = (0..s.iter().product()).map(|i| (i * 7 % 11) as f32 * 0.3 - 1.4).collect();
-            HostTensor::f32s(s, &values)
-        });
-        (g, y, data.to_vec())
-    }
-
-    fn assert_layer_is_right(d: &CpuDevice) {
-        let (g, y, inputs) = small_layer();
-        let got = run(d, &g, &[y], &inputs).unwrap().remove(0);
-        let by_slot: HashMap<u32, HostTensor> = (0..).zip(inputs).collect();
-        let want = eval(&g, &[y], &by_slot).unwrap().outputs.remove(0);
-        for (a, b) in got.data.iter().zip(&want.data) {
-            let (Scalar::F32(a), Scalar::F32(b)) = (a, b) else { panic!() };
-            assert!((a - b).abs() <= 1e-5 * b.abs().max(1.0), "{got:?}\n{want:?}");
-        }
-    }
-
-    #[test]
-    fn layer_matches_interpreter() {
-        assert_layer_is_right(&TempDir::new("layer").device());
-    }
-
-    #[test]
-    fn constants_survive() {
-        let mut g = Graph::new();
-        let floats =
-            [0.1, 1e-45, f32::MAX, f32::MIN_POSITIVE, -0.0, 1.0, 1e16, f32::INFINITY, f32::NEG_INFINITY];
-        let mut values: Vec<Scalar> = floats.map(Scalar::F32).to_vec();
-        values.extend([
-            Scalar::F32(f32::NAN),
-            Scalar::Bool(true),
-            Scalar::Bool(false),
-            Scalar::U32(u32::MAX),
-        ]);
-        values.extend([i32::MIN, i32::MAX, -1].map(Scalar::I32));
-        values.extend([i64::MIN, i64::MAX, -1].map(Scalar::I64));
-        let targets: Vec<NodeId> = values.iter().map(|&v| g.constant(v)).collect();
-        let dir = TempDir::new("constants");
-        let got = run(&dir.device(), &g, &targets, &[]).unwrap();
-        for (got, want) in got.iter().zip(values) {
-            assert!(same(got.data[0], want), "{got:?} should be {want:?}");
-        }
-    }
-
-    /// Interesting values of each type.
-    fn edges(dtype: DType) -> Vec<Scalar> {
-        match dtype {
-            DType::F32 => {
-                let big = [3e10, -3e10, 1e20, -1e20, 2147483648.0, 4294967296.0, 9.223372e18];
-                let small = [0.0, -0.0, 0.5, -0.5, -1.0, 2.9, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
-                big.iter().chain(&small).map(|&v| Scalar::F32(v)).collect()
-            }
-            DType::I32 => [-7, -1, 1, 2, i32::MAX, i32::MIN].map(Scalar::I32).to_vec(),
-            DType::U32 => [1, 2, 7, u32::MAX].map(Scalar::U32).to_vec(),
-            DType::I64 => [-7, -1, 1, 2, 1 << 32, i64::MAX, i64::MIN].map(Scalar::I64).to_vec(),
-            DType::Bool => [false, true].map(Scalar::Bool).to_vec(),
-        }
-    }
-
-    #[test]
-    fn number_edges() {
-        use BinaryOp::*;
-        let dir = TempDir::new("edges");
-        let d = dir.device();
-        for dtype in DType::ALL {
-            let values = edges(dtype);
-            let n = values.len();
-            // Every pair of values.
-            let left: Vec<Scalar> = (0..n * n).map(|i| values[i / n]).collect();
-            let right: Vec<Scalar> = (0..n * n).map(|i| values[i % n]).collect();
-            let mut g = Graph::new();
-            let a = g.buffer(&[n * n], dtype).unwrap();
-            let b = g.buffer(&[n * n], dtype).unwrap();
-            let all = [Add, Mul, Max, IDiv, Mod, Lt, Ne, And, Or, Xor];
-            // The graph itself knows which ops suit this type.
-            let ops: Vec<_> = all.into_iter().filter_map(|op| Some((op, g.binary(op, a, b).ok()?))).collect();
-            let casts = DType::ALL.map(|to| (to, g.cast(a, to).unwrap()));
-            let targets: Vec<NodeId> =
-                ops.iter().map(|o| o.1).chain(casts.iter().filter(|c| c.0 != dtype).map(|c| c.1)).collect();
-            let got = run(&d, &g, &targets, &[list(left.clone()), list(right.clone())]).unwrap();
-            let casts = casts.iter().filter(|c| c.0 != dtype);
-            for (i, (op, _)) in ops.iter().enumerate() {
-                for j in 0..n * n {
-                    let want = scalar_ops::binary(*op, left[j], right[j]).unwrap();
-                    let got = got[i].data[j];
-                    assert!(
-                        same(got, want),
-                        "{:?} {op:?} {:?} gave {got:?}, not {want:?}",
-                        left[j],
-                        right[j]
-                    );
-                }
-            }
-            for (i, (to, _)) in casts.enumerate() {
-                for j in 0..n * n {
-                    let (got, want) = (got[ops.len() + i].data[j], scalar_ops::cast(left[j], *to));
-                    assert!(same(got, want), "{:?} to {to:?} gave {got:?}, not {want:?}", left[j]);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_compiler_knows_integers_wrap() {
-        // Plain C may assume x + 1 < x is never true, and skip the work.
-        let mut g = Graph::new();
-        let x = g.buffer(&[2], DType::I32).unwrap();
-        let one = g.full(Scalar::I32(1), &[2]).unwrap();
-        let next = g.binary(BinaryOp::Add, x, one).unwrap();
-        let y = g.binary(BinaryOp::Lt, next, x).unwrap();
-        let dir = TempDir::new("wrap");
-        let got = run(&dir.device(), &g, &[y], &[list(vec![Scalar::I32(5), Scalar::I32(i32::MAX)])]).unwrap();
-        assert_eq!(got[0].data, [Scalar::Bool(false), Scalar::Bool(true)]);
-    }
-
-    fn i64s(values: &[i64]) -> HostTensor {
-        list(values.iter().map(|&v| Scalar::I64(v)).collect())
-    }
-
-    #[test]
-    fn gather_out_of_range() {
-        let mut g = Graph::new();
-        let x = g.buffer(&[5], DType::F32).unwrap();
-        let i = g.buffer(&[2], DType::I64).unwrap();
-        let y = g.gather(x, 0, i).unwrap();
-        let dir = TempDir::new("gather");
-        let x = HostTensor::f32s(&[5], &[0., 1., 2., 3., 4.]);
-        let d = dir.device();
-        assert_eq!(
-            run(&d, &g, &[y], &[x.clone(), i64s(&[4, 0])]).unwrap(),
-            [HostTensor::f32s(&[2], &[4., 0.])]
-        );
-        for bad in [-1, 5, i64::MAX, i64::MIN] {
-            let r = run(&d, &g, &[y], &[x.clone(), i64s(&[0, bad])]);
-            let Err(Error::Runtime(m)) = r else { panic!("{r:?}") };
-            assert!(m.contains("Gather") && m.contains("k0"), "{m}");
-        }
-    }
-
-    #[test]
-    fn division_by_zero() {
-        for op in [BinaryOp::IDiv, BinaryOp::Mod] {
-            let mut g = Graph::new();
-            let a = g.buffer(&[2], DType::I64).unwrap();
-            let b = g.buffer(&[2], DType::I64).unwrap();
-            let y = g.binary(op, a, b).unwrap();
-            let dir = TempDir::new("division");
-            let r = run(&dir.device(), &g, &[y], &[i64s(&[1, 1]), i64s(&[1, 0])]);
-            let Err(Error::Runtime(m)) = r else { panic!("{r:?}") };
-            assert!(m.contains("division by zero") && m.contains("k0"), "{m}");
-        }
-    }
-
-    #[test]
-    fn gather_inside_padding_is_not_checked() {
-        // The index has two entries, and padding adds two more that must not be looked up.
-        let mut g = Graph::new();
-        let x = g.buffer(&[3], DType::F32).unwrap();
-        let i = g.buffer(&[2], DType::I64).unwrap();
-        let y = g.gather(x, 0, i).unwrap();
-        let y = g.pad(y, &[(1, 1)]).unwrap();
-        let dir = TempDir::new("padded-gather");
-        let got = run(&dir.device(), &g, &[y], &[HostTensor::f32s(&[3], &[7., 8., 9.]), i64s(&[2, 1])]);
-        assert_eq!(got.unwrap(), [HostTensor::f32s(&[4], &[0., 9., 8., 0.])]);
-    }
-
-    #[test]
-    fn forty_doublings() {
-        let mut g = Graph::new();
-        let x = g.buffer(&[1], DType::F32).unwrap();
-        let y = (0..40).fold(x, |x, _| g.binary(BinaryOp::Add, x, x).unwrap());
-        let dir = TempDir::new("doublings");
-        let got = run(&dir.device(), &g, &[y], &[HostTensor::f32s(&[1], &[1.0])]).unwrap();
-        assert_eq!(got, [HostTensor::f32s(&[1], &[2f32.powi(40)])]);
-    }
+    device_checks!(device);
 
     #[test]
     fn second_compile_uses_cache() {
         let dir = TempDir::new("cache");
-        assert_layer_is_right(&dir.device());
-        assert_layer_is_right(&CpuDevice::new(dir.fake_compiler("exit 1")));
+        checks::layer_matches_interpreter(&dir.device());
+        checks::layer_matches_interpreter(&CpuDevice::new(dir.fake_compiler("exit 1")));
     }
 
     #[test]
     fn the_compiler_version_is_asked_for_once() {
         let dir = TempDir::new("version");
         let d = CpuDevice::new(dir.fake_compiler("exec clang \"$@\""));
-        assert_layer_is_right(&d);
-        assert_layer_is_right(&d);
+        checks::layer_matches_interpreter(&d);
+        checks::layer_matches_interpreter(&d);
         assert_eq!(fs::read_to_string(dir.0.join("asked")).unwrap().lines().count(), 1);
     }
 
     #[test]
     fn damaged_cache_file_is_rebuilt() {
         let dir = TempDir::new("damaged");
-        assert_layer_is_right(&dir.device());
+        checks::layer_matches_interpreter(&dir.device());
         let files: Vec<_> = fs::read_dir(dir.0.join("cache")).unwrap().map(|f| f.unwrap().path()).collect();
         assert_eq!(files.len(), 1, "{files:?}");
         // Replace the file rather than writing into it, in case the old library is still mapped.
         fs::remove_file(&files[0]).unwrap();
         fs::write(&files[0], "junk").unwrap();
-        assert_layer_is_right(&dir.device());
+        checks::layer_matches_interpreter(&dir.device());
         assert!(fs::metadata(&files[0]).unwrap().len() > 100);
     }
 
@@ -690,39 +459,5 @@ mod tests {
         assert!(matches!(e, Error::Compile { .. }));
         assert!(e.to_string().contains("bad thing") && e.to_string().contains("int32_t k0("), "{e}");
         assert_eq!(fs::read_dir(dir.0.join("cache")).unwrap().count(), 0, "left files behind");
-    }
-
-    #[test]
-    fn reading_or_writing_the_wrong_size() {
-        let dir = TempDir::new("sizes");
-        let d = dir.device();
-        let b = d.alloc(8).unwrap();
-        d.write(b, &[7; 8]).unwrap();
-        assert!(matches!(d.write(b, &[0; 9]), Err(Error::Invalid(_))));
-        assert!(matches!(d.read(b, &mut [0; 7]), Err(Error::Invalid(_))));
-        let mut back = [0; 8];
-        d.read(b, &mut back).unwrap();
-        assert_eq!(back, [7; 8]);
-        d.free(b);
-        assert!(matches!(d.read(b, &mut back), Err(Error::Invalid(_))));
-    }
-
-    #[test]
-    fn running_with_the_wrong_buffers() {
-        let dir = TempDir::new("buffers");
-        let d = dir.device();
-        let (g, y, _) = small_layer();
-        let s = schedule(&g, &[y], true).unwrap();
-        let exe = d.compile(&[lower(&g, &s.kernels[0], "k0", 3, &|n| n.0 as usize)]).unwrap();
-        assert!(matches!(d.run(&exe, &[]), Err(Error::Invalid(_))));
-        assert!(matches!(d.run(&exe, &[BufferId(99); 4]), Err(Error::Invalid(_))));
-    }
-
-    #[test]
-    fn impossible_allocation() {
-        let d = TempDir::new("alloc").device();
-        assert!(d.alloc(usize::MAX).is_err());
-        let empty = d.alloc(0).unwrap();
-        d.read(empty, &mut []).unwrap();
     }
 }

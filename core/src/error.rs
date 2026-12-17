@@ -13,7 +13,7 @@ pub enum Error {
     Invalid(String),
     /// There is no C compiler to run.
     MissingCompiler(String),
-    /// The C compiler rejected our generated code. This is a bug in this crate.
+    /// The compiler for the device rejected our generated code. This is a bug in this crate.
     Compile { source: String, stderr: String },
     /// A program was valid but failed while running, such as an index out of range.
     Runtime(String),
@@ -28,7 +28,7 @@ impl fmt::Display for Error {
             Error::Compile { source, stderr } => {
                 let start: String = source.chars().take(MAX_SHOWN).collect();
                 let more = if start.len() < source.len() { "\n... (cut short)" } else { "" };
-                write!(f, "the C compiler failed:\n{stderr}\nGenerated source:\n{start}{more}")
+                write!(f, "the compiler rejected our own code:\n{stderr}\nGenerated source:\n{start}{more}")
             }
         }
     }
