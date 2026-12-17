@@ -148,6 +148,40 @@ kernel void k0(device float *out [[buffer(0)]], device const float *in1 [[buffer
 
 To see both for yourself, run `python examples/core_demo.py --device cpu`, or `--device metal`.
 
+## ONNX
+
+[ONNX](https://onnx.ai) is the file format that lets frameworks exchange models. Install with
+`pip install '.[onnx]'`, and then:
+
+```python
+import numpy as np
+
+from tensorops.onnx import export_onnx, import_onnx
+from tensorops.tensor import Tensor
+
+x = Tensor(np.ones((2, 3)))
+y = (x @ Tensor(np.full((3, 4), 0.5), weight=True)).softmax(1)
+export_onnx(y, "model.onnx", inputs=x)
+
+model = import_onnx("model.onnx")
+print(model(np.ones((2, 3))).values)  # [[0.25 0.25 0.25 0.25] [0.25 0.25 0.25 0.25]]
+```
+
+ONNX comes with tests for each of its operators. The importer passes **1,010 of the 1,884**, with no wrong
+answers, on the CPU and on the GPU (`onnx` 1.23.2, December 2026). Of the other 874, 541 need types or
+control flow that TensorOps leaves out, 51 use an opset before 12, and 282 need an operator or a setting
+that is still missing. The importer then raises one error that lists what it lacks, before anything runs.
+
+Each operator is a short Python function that builds it from the primitives, so it runs on every device.
+Many operators need no code at all, because ONNX defines them with simpler ones:
+[`expand.py`](tensorops/onnx/expand.py) replaces one `Attention` by 66 simpler steps, and fusion joins
+what belongs together again.
+
+```bash
+python benchmarks/onnx_score.py                            # the score, and what is missing most
+python examples/tensorops/mnist.py --onnx mnist.onnx       # trains, saves, loads and tests again
+```
+
 ## Results
 
 The network from [`examples/tensorops/mnist.py`](examples/tensorops/mnist.py): 784-256-256-256-10, batches
@@ -186,8 +220,8 @@ All of them take `--device cpu` or `--device metal`.
 - **Losses:** L1, MSE, BCE, cross-entropy.
 - **Optimisers:** SGD, Adam and AdamW, with weight decay and gradient clipping. A step
   whose gradients are not finite raises an error and changes nothing.
-- **ONNX:** `export_onnx` and `import_onnx` in `tensorops/utils/onnx_exporter.py`, for fully connected
-  networks and the operators above.
+- **ONNX:** `export_onnx` saves the operators above. `import_onnx` runs models from opset 12 to 28, with
+  inputs of any size that the file leaves open, in `f32`, `i32`, `i64`, `u32` and `bool`.
 
 ## What does not work yet
 
@@ -196,8 +230,10 @@ All of them take `--device cpu` or `--device metal`.
   `spawn`, or use the CPU in them.
 - **Numbers below 1.2e-38** can become 0 on the GPU. So dividing by a number above 8.5e37 is wrong there.
 - **Loops over more than 4,294,967,295 elements** do not run on the GPU. They raise an error.
-- **Convolutions, pooling, indexing and dropout.** So most ONNX models cannot be imported yet. An
-  operator that is missing raises an error that names it.
+- **Convolutions, pooling and recurrent layers.** So most image models cannot be imported yet.
+- **Training an imported model.** It can only be run.
+- **16-bit and 64-bit decimals, and 8-bit and 16-bit integers.** The error names the type.
+- **Indexing and dropout** in the Tensor API.
 - **Matmuls on padded or gathered inputs** are correct but slow, because they miss the block layout above.
 - **Very long chains** of steps compile slowly, so they are cut into pieces of about 1000.
 - **Python 3.14,** until the Rust bindings are upgraded.
@@ -215,7 +251,7 @@ cargo test --release --manifest-path core/Cargo.toml -- --include-ignored    # a
 Without a GPU, `pytest` skips the Metal tests. With `TENSOROPS_REQUIRE_METAL=1` it fails instead.
 
 Every primitive is checked against a slow, simple interpreter, also on random graphs. Gradients, losses and
-optimisers are checked against PyTorch, and ONNX files against ONNX Runtime.
+optimisers are checked against PyTorch, and ONNX files against ONNX Runtime and ONNX's own tests.
 
 | Setting | What it does |
 |---|---|
