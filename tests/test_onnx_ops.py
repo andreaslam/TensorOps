@@ -444,3 +444,112 @@ def test_range():
         for dtype in (np.int64, np.float32):
             names = {"a": dtype(start), "b": dtype(stop), "c": dtype(step)}
             check([("Range", "a b c", "y")], {"x": F}, constants=names)
+
+
+# Reductions
+
+REDUCTIONS = ["ReduceSum", "ReduceMean", "ReduceMax", "ReduceMin", "ReduceProd"]
+
+
+def reduced(op, x, axes, opset=18, **settings):
+    """Older versions take the axes as a setting."""
+    if axes is None:
+        return check([(op, "x", "y", settings)], {"x": x}, opset=opset)
+    if opset < 18 and op != "ReduceSum":
+        return check([(op, "x", "y", settings | {"axes": axes})], {"x": x}, opset=opset)
+    return check([(op, "x a", "y", settings)], {"x": x}, constants={"a": np.array(axes, np.int64)}, opset=opset)
+
+
+@pytest.mark.parametrize("op", REDUCTIONS)
+def test_reductions(op):
+    x = CUBE / 10 + 0.5
+    for opset in (13, 18):
+        for axes in (None, [1], [-1, 0], [0, 1, 2]):
+            for keep in (0, 1):
+                reduced(op, x, axes, opset, keepdims=keep)
+    reduced(op, I, [1])
+    reduced(op, x, [], noop_with_empty_axes=1)
+    reduced(op, x, [])
+
+
+def test_reducing_nothing():
+    nothing = np.zeros((2, 0), np.float32)
+    for op, want in [("ReduceSum", 0), ("ReduceProd", 1), ("ReduceMax", -np.inf), ("ReduceMin", np.inf)]:
+        out = ours([(op, "x a", "y", {"keepdims": 0})], {"x": nothing}, constants={"a": np.array([1])}, opset=20)
+        same(out, np.full(2, want, np.float32))
+    for op, want in [("ReduceMax", False), ("ReduceMin", True)]:
+        none = nothing.astype(bool)
+        out = ours([(op, "x a", "y", {"keepdims": 0})], {"x": none}, constants={"a": np.array([1])}, opset=20)
+        same(out, np.full(2, want))
+
+
+def test_reducing_booleans():
+    axes = {"a": np.array([1])}
+    same(ours([("ReduceMax", "x a", "y")], {"x": B}, constants=axes, opset=20), B.max(1, keepdims=True))
+    same(ours([("ReduceMin", "x a", "y")], {"x": B}, constants=axes, opset=20), B.min(1, keepdims=True))
+
+
+def test_reducing_the_smallest_whole_number():
+    x = np.array([[-(2**31), 5]], np.int32)
+    same(reduced("ReduceMin", x, [1]), x[:, :1])
+
+
+def test_mean_of_whole_numbers():
+    x = np.array([[-7, 2], [5, 2]], np.int32)
+    same(reduced("ReduceMean", x, [1]), np.array([[-2], [3]], np.int32))
+
+
+@pytest.mark.parametrize("op", ["Softmax", "LogSoftmax", "Hardmax"])
+def test_softmax(op):
+    x = np.sin(CUBE * 3).astype(np.float32)
+    for axis in (0, 1, -1):
+        # Before version 13, it ran over all axes from this one on.
+        old = check([(op, "x", "y", {"axis": axis})], {"x": x}, opset=12)
+        new = check([(op, "x", "y", {"axis": axis})], {"x": x})
+        assert np.allclose(old, new) == (axis == -1)
+    check([(op, "x", "y")], {"x": x}, opset=12)
+    check([(op, "x", "y")], {"x": x})
+
+
+def test_softmax_of_large_numbers():
+    x = np.array([[1000, 1001, -1000]], np.float32)
+    for op in ("Softmax", "LogSoftmax"):
+        check([(op, "x", "y")], {"x": x})
+
+
+@pytest.mark.parametrize("op", ["ArgMax", "ArgMin"])
+def test_best_place(op):
+    x = np.array([[2, 1, 2], [3, 3, 3], [1, 5, 1]], np.float32)
+    for last in (0, 1):
+        for keep in (0, 1):
+            for axis in (0, -1):
+                settings = {"axis": axis, "keepdims": keep, "select_last_index": last}
+                check([(op, "x", "y", settings)], {"x": x})
+                check([(op, "x", "y", settings)], {"x": x.astype(np.int32)})
+    check([(op, "x", "y")], {"x": x})
+
+
+def test_best_place_among_the_smallest_whole_numbers():
+    x = np.array([-(2**31), 0, 5], np.int32)
+    same(check([("ArgMin", "x", "y")], {"x": x}), np.array([0]))
+
+
+def test_running_sum():
+    for settings in ({}, {"reverse": 1}, {"exclusive": 1}, {"reverse": 1, "exclusive": 1}):
+        for axis in (0, 1, -1):
+            constants = {"a": np.array(axis)}
+            check([("CumSum", "x a", "y", settings)], {"x": CUBE}, constants=constants)
+    check([("CumSum", "x a", "y")], {"x": I}, constants={"a": np.array(1)})
+
+
+def test_normalising():
+    for p in (1, 2):
+        check([("LpNormalization", "x", "y", {"p": p, "axis": 1})], {"x": F})
+    zeros = np.zeros((2, 2), np.float32)
+    same(ours([("LpNormalization", "x", "y", {"p": 2})], {"x": zeros}), zeros)
+
+
+def test_global_pooling():
+    x = np.sin(np.arange(48, dtype=np.float32)).reshape(1, 2, 4, 6)
+    check([("GlobalAveragePool", "x", "y")], {"x": x})
+    check([("GlobalMaxPool", "x", "y")], {"x": x})
