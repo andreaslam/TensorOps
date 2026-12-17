@@ -13,7 +13,7 @@ import pickle
 
 import numpy as np
 
-from . import lazy
+from . import lazy, windows
 from .device import TensorOpsDevice, usable
 from .lazy import Gradients, Node, ShapeError, apply, const, size
 
@@ -854,6 +854,65 @@ class PermuteOP(OP):
 
     def build(self, x):
         return apply("Permute", x, arg=self.dims)
+
+
+class WindowOP(OP):
+    """Looks at images through a moving window. Images have the shape (batch, channels, *image), with any
+    number of image axes. A setting is one number for each of those, or a single one for all of them."""
+
+    def __init__(self, *parents: Tensor, **settings) -> None:
+        self.settings = {}
+        axes = max(len(parents[0].shape) - 2, 0)
+        for name, value in settings.items():
+            each = (value,) * axes if isinstance(value, (int, np.integer)) else tuple(value)
+            least = 0 if name == "padding" else 1
+            if len(each) != axes or any(v < least for v in each):
+                raise ValueError(f"{type(self).__name__}: {name} must be {axes} numbers from {least}, not {value}")
+            self.settings[name] = tuple(int(v) for v in each)
+        super().__init__(*parents)
+
+    def build(self, *src):
+        try:
+            pads = tuple((p, p) for p in self.settings["padding"])
+            return self.look(*src, pads=pads, **{k: v for k, v in self.settings.items() if k != "padding"})
+        except ShapeError as e:
+            raise ShapeError(f"{type(self).__name__}: {e}") from None
+
+
+class Conv(WindowOP):
+    """A convolution with weights of shape (out, in / groups, *window) and a bias of shape (out,)."""
+
+    def __init__(
+        self, x: Tensor, weights: Tensor, bias: Tensor | None = None, *, stride=1, padding=0, dilation=1, groups=1
+    ) -> None:
+        self.groups = groups
+        parents = [x, weights] if bias is None else [x, weights, bias]
+        super().__init__(*parents, stride=stride, padding=padding, dilation=dilation)
+
+    def look(self, x, weights, bias=None, **settings):
+        return windows.convolve(x, weights, bias, groups=self.groups, **settings)
+
+
+class MaxPool(WindowOP):
+    """The largest pixel in each window. The windows lie side by side unless a stride is given."""
+
+    def __init__(self, x: Tensor, size, stride=None, padding=0, dilation=1) -> None:
+        stride = size if stride is None else stride
+        super().__init__(x, window=size, stride=stride, padding=padding, dilation=dilation)
+
+    def look(self, x, **settings):
+        return windows.max_pool(x, **settings)
+
+
+class AveragePool(WindowOP):
+    """The mean of each window, where padding counts as 0."""
+
+    def __init__(self, x: Tensor, size, stride=None, padding=0) -> None:
+        super().__init__(x, window=size, stride=size if stride is None else stride, padding=padding)
+
+    def look(self, x, **settings):
+        dilation = (1,) * len(settings["window"])
+        return windows.average_pool(x, dilation=dilation, count_padding=True, **settings)
 
 
 class StopGrad(OP):
