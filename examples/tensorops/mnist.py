@@ -123,11 +123,12 @@ class MNISTModel(SequentialModel):
             self.loss = self.loss_criterion(
                 self.model_output_layer.layer_output, self.targets
             )
+        self.input_tensor = self.model_input_layer.layer_input_tensors
 
 
 def train(model, optim, images, labels, epochs, rng):
     """Trains on full batches in a random order. Yields the epoch, the batch and the loss."""
-    inputs, targets = model.model_input_layer.layer_input_tensors, model.targets
+    inputs, targets = model.input_tensor, model.targets
     wanted = one_hot(labels)
     model.train()
     for epoch in range(epochs):
@@ -149,7 +150,7 @@ def accuracy(model, images, labels, run=None):
     correct = 0
     for start in range(0, len(images), model.batch_size):
         batch = images[start : start + model.batch_size]
-        full = np.zeros((model.batch_size, images.shape[1]), np.float32)
+        full = np.zeros((model.batch_size, *images.shape[1:]), np.float32)
         full[: len(batch)] = batch
         predicted = run(full).argmax(1).values[: len(batch)]
         correct += int((predicted == labels[start : start + len(batch)]).sum())
@@ -168,8 +169,7 @@ def save_onnx(model, path, device):
         import onnxruntime
     except ImportError:
         return loaded
-    shape = model.model_input_layer.layer_input_tensors.shape
-    x = np.random.default_rng(0).random(shape, np.float32)
+    x = np.random.default_rng(0).random(model.input_tensor.shape, np.float32)
     session = onnxruntime.InferenceSession(path, providers=["CPUExecutionProvider"])
     [theirs] = session.run(None, {session.get_inputs()[0].name: x})
     far = np.abs(loaded(x).values - theirs).max() / np.abs(theirs).max()

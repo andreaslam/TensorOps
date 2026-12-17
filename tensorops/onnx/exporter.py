@@ -18,8 +18,11 @@ from tensorops.tensor import (
     OP,
     Abs,
     Add,
+    AveragePool,
+    Conv,
     Cos,
     Div,
+    Dropout,
     ElementMul,
     Exp,
     ExpandOP,
@@ -27,6 +30,7 @@ from tensorops.tensor import (
     LeakyReLU,
     MatMul,
     Max,
+    MaxPool,
     Min,
     PermuteOP,
     Pow,
@@ -99,8 +103,9 @@ def _one_number(t: Tensor, name: str) -> float:
 
 
 class _Exporter:
-    def __init__(self, opset: int, reserved: set[str]) -> None:
+    def __init__(self, opset: int, reserved: set[str], outputs: list[Tensor]) -> None:
         self.opset = opset
+        self.outputs = outputs
         self.reserved = reserved  # Names that the user picked.
         self.names: dict[Tensor, str] = {}
         self.counts: dict[str, int] = {}
@@ -154,6 +159,23 @@ class _Exporter:
         elif isinstance(op, (ShapeOP, ExpandOP)):
             shape = self.constant("shape", np.array(op.shape, np.int64))
             self.add("Reshape" if isinstance(op, ShapeOP) else "Expand", [self.name(x), shape], op)
+        elif isinstance(op, (Conv, MaxPool, AveragePool)):
+            settings = op.settings
+            names = {"window": "kernel_shape", "stride": "strides", "dilation": "dilations"}
+            attributes = {names[k]: list(v) for k, v in settings.items() if k in names}
+            # First what goes before every axis, then what goes after.
+            attributes["pads"] = list(settings["padding"]) * 2
+            if isinstance(op, Conv):
+                attributes["group"] = op.groups
+            if isinstance(op, AveragePool):
+                attributes["count_include_pad"] = 1
+            self.add(type(op).__name__, [self.name(p) for p in op.parents], op, **attributes)
+        elif isinstance(op, Dropout):
+            # A saved model is for using, and then dropout does nothing.
+            if any(op is out for out in self.outputs):
+                self.add("Identity", [self.name(x)], op)
+            else:
+                self.names[op] = self.name(x)
         elif isinstance(op, PermuteOP):
             self.add("Transpose", [self.name(x)], op, perm=list(op.dims))
         elif isinstance(op, LeakyReLU):
@@ -200,7 +222,7 @@ def export_onnx(
         if picked.count(name) > 1:
             raise ValueError(f"export_onnx: the name {name!r} is used twice")
 
-    exporter = _Exporter(int(opset_version), set(picked))
+    exporter = _Exporter(int(opset_version), set(picked), outputs)
     if output_names is not None:
         exporter.names.update(zip(outputs, output_names))
     for i, t in enumerate(input_tensors):

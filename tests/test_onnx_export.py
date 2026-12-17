@@ -13,7 +13,7 @@ ort = pytest.importorskip("onnxruntime")
 from tensorops import lazy
 from tensorops.loss import MSELoss
 from tensorops.onnx import export_onnx, import_onnx
-from tensorops.tensor import Max, Min, Tensor, leaky_relu
+from tensorops.tensor import AveragePool, Conv, Dropout, Max, MaxPool, Min, Tensor, leaky_relu
 from tensorops.utils.models import SequentialModel
 
 X = np.array([[0.5, -1.0, 2.0], [1.5, 0.25, -0.5]], np.float32)
@@ -158,3 +158,43 @@ def test_mnist_example_exports(tmp_path):
     assert done.returncode == 0, done.stderr
     assert float(done.stdout.split("ONNX Runtime: ")[1].split()[0]) < 1e-5
     assert {node.op_type for node in onnx.load(path).graph.node} == {"MatMul", "Add", "LeakyRelu"}
+
+
+def test_export_cnn():
+    rng = np.random.default_rng(0)
+    values = rng.normal(size=(2, 4, 16, 15)).astype(np.float32)
+    x = Tensor(values, requires_grad=False)
+    w, b = Tensor(rng.normal(size=(6, 2, 3, 2)), weight=True), Tensor(rng.normal(size=6), weight=True)
+    dropouts = []
+
+    def dropout(x):
+        dropouts.append(Dropout(x, 0.5))
+        dropouts[-1].training = False
+        dropouts[-1].rebuild()
+        return dropouts[-1]
+
+    y = Conv(x, w, b, stride=(1, 2), padding=(2, 1), dilation=(2, 1), groups=2)
+    y = dropout(MaxPool(y, 3, 1, 1, (1, 1)))
+    y = AveragePool(y, (3, 2), 2, 1)
+    y = Conv(y, Tensor(rng.normal(size=(3, 6, 1, 1)), weight=True))
+    proto = export_onnx(y, inputs=x)
+    assert [node.op_type for node in proto.graph.node] == ["Conv", "MaxPool", "AveragePool", "Conv"]
+    check_round_trip(proto, values, y.values)
+
+
+def test_export_dropout_at_the_ends():
+    x = Tensor(X)
+    for names in (None, ["y"]):
+        proto = export_onnx(Dropout(x), inputs=x, output_names=names)
+        check_round_trip(proto, X, X)
+
+
+def test_cnn_example_exports(tmp_path):
+    path = tmp_path / "cnn.onnx"
+    example = Path(__file__).parents[1] / "examples" / "tensorops" / "mnist_cnn.py"
+    command = [sys.executable, str(example), "--smoke", "--onnx", str(path)]
+    done = subprocess.run(command, capture_output=True, text=True, cwd=tmp_path)
+    assert done.returncode == 0, done.stderr
+    assert float(done.stdout.split("ONNX Runtime: ")[1].split()[0]) < 1e-5
+    kinds = {node.op_type for node in onnx.load(path).graph.node}
+    assert {"Conv", "MaxPool"} <= kinds and "Dropout" not in kinds

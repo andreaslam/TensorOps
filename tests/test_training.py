@@ -15,7 +15,8 @@ from tensorops.tensorops_core import compile_count
 
 from tensorops import lazy
 from tensorops.loss import CrossEntropyLoss
-from tensorops.optim import AdamW
+from tensorops.optim import Adadelta, AdamW
+from tensorops.tensor import Dropout
 
 ROOT = Path(__file__).parent.parent
 EXAMPLE = ROOT / "examples" / "tensorops" / "mnist.py"
@@ -83,3 +84,58 @@ def test_smoke_matches_the_pytorch_example():
     ours, theirs = run(EXAMPLE), run(ROOT / "examples" / "pytorch" / "mnist.py")
     for name, value in theirs.items():
         np.testing.assert_allclose(ours[name], value, rtol=1e-4, atol=1e-6, err_msg=name)
+
+
+def load_cnn(monkeypatch, library):
+    """The CNN example for TensorOps or PyTorch. Each imports the `mnist.py` that is next to it."""
+    folder = ROOT / "examples" / library
+    monkeypatch.syspath_prepend(str(folder))
+    for name in ("mnist", "helpers"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    spec = importlib.util.spec_from_file_location(f"cnn_{library}", folder / "mnist_cnn.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_cnn_step_matches_pytorch(monkeypatch, device):
+    ours = load_cnn(monkeypatch, "tensorops").CNN(batch_size=8, seed=1, device=device)
+    theirs = load_cnn(monkeypatch, "pytorch").CNN(seed=1)
+    theirs.eval()  # Dropout drops others in PyTorch, so it is off in both.
+    for op in ours.context:
+        if isinstance(op, Dropout):
+            op.training = False
+    optim = Adadelta(ours.weights, lr=1.0)
+    torch_optim = torch.optim.Adadelta(theirs.parameters(), lr=1.0)
+
+    rng, compiled = np.random.default_rng(0), []
+    for _ in range(5):
+        images = rng.normal(size=(8, 1, 28, 28)).astype(np.float32)
+        labels = rng.integers(0, 10, 8)
+        ours.input_tensor.values = images
+        ours.targets.values = np.eye(10)[labels]
+        ours.context.forward()
+        ours.backward(device_optim=optim)
+        want = torch.nn.functional.cross_entropy(theirs(torch.tensor(images)), torch.tensor(labels))
+        torch_optim.zero_grad()
+        want.backward()
+        torch_optim.step()
+        np.testing.assert_allclose(ours.loss.item(), want.item(), rtol=1e-4)
+        compiled.append(compile_count())
+    assert compiled[0] == compiled[-1], "a step after the first compiled something"
+
+
+@pytest.mark.parametrize("library", ["tensorops", "pytorch"])
+def test_cnn_example_smoke(library, tmp_path):
+    done = subprocess.run(
+        [sys.executable, str(ROOT / "examples" / library / "mnist_cnn.py"), "--smoke"],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env=os.environ | {"PYTHONPATH": str(ROOT)},
+    )
+    assert done.returncode == 0, done.stderr
+    losses = json.loads(done.stdout)["losses"]
+    assert losses[-1] < losses[0] / 2
+    assert not list(tmp_path.iterdir()), "it downloaded something"
