@@ -11,15 +11,15 @@
 
 TensorOps looks like a small PyTorch: tensors, gradients, layers, losses and optimisers. Underneath, it
 does not call a library for the maths. It writes down what you asked for, joins the steps that belong
-together, writes C for them, compiles it and runs it on every core.
+together, writes C or Metal code for them, compiles it, and runs it on every CPU core or on the GPU.
 
 A whole MNIST training step (the network, the loss, the gradients and the AdamW update) becomes one
-program of 57 loops, and takes about 4.4 ms.
+program of 57 loops. It takes about 3.7 ms on the GPU of a Mac and 4.3 ms on its CPU.
 
 ## Quick start
 
-You need Python 3.11 to 3.13, [Rust](https://rustup.rs) to build it, and `clang`, which TensorOps uses
-while it runs (on macOS: `xcode-select --install`). It has only been tested on an Apple silicon Mac.
+You need Python 3.11 to 3.13, [Rust](https://rustup.rs) to build it, and `clang`, which the CPU backend
+uses while it runs (on macOS: `xcode-select --install`). It has only been tested on an Apple silicon Mac.
 
 ```bash
 git clone https://github.com/andreaslam/TensorOps.git
@@ -52,6 +52,18 @@ print(y)           # Tanh(shape=(3,), not computed yet, ...)
 print(y.tolist())  # compiles and runs one loop
 ```
 
+Tensors go to the GPU if there is one, and to the CPU otherwise. You can also choose:
+
+```python
+from tensorops.tensor import Tensor
+
+x = Tensor([1.0, 2.0], device="cpu")  # or "metal"
+print((x * 2).device)                 # TensorOpsDevice.CPU
+```
+
+`x.to("metal")` moves a tensor, and setting `TENSOROPS_DEVICE=cpu` changes the default. Using tensors from
+two devices in one calculation is an error, because a hidden copy would only make it slow.
+
 ## How it works
 
 ```mermaid
@@ -61,14 +73,17 @@ flowchart TD
     C --> D["Gradients, as more primitives<br/><i>core/src/autograd.rs</i>"]
     D --> E["Simplify: remove work that changes nothing<br/><i>core/src/simplify.rs</i>"]
     E --> F["Fusion: decide which steps share a loop<br/><i>core/src/schedule.rs</i>"]
-    F --> G["Loops, split into blocks that fit the CPU registers<br/><i>core/src/lower.rs, tile.rs</i>"]
-    G --> H["C, compiled by clang and kept on disk<br/><i>core/src/codegen/c.rs, device/cpu.rs</i>"]
-    H --> I["Run on all cores<br/><i>core/src/threads.rs</i>"]
+    F --> G["Loops<br/><i>core/src/lower.rs</i>"]
+    G --> H["CPU: split into blocks that fit the registers<br/><i>core/src/tile.rs</i>"]
+    H --> I["C, compiled by clang, run on all cores<br/><i>core/src/codegen/c.rs, device/cpu.rs</i>"]
+    G --> J["GPU: share long sums between threads<br/><i>core/src/team.rs</i>"]
+    J --> K["Metal, compiled by macOS, one thread per output<br/><i>core/src/codegen/metal.rs, device/metal.rs</i>"]
 ```
 
 There are only a few dozen primitives. A matmul is not one of them: it is `Reshape`, `Expand`, `Mul` and
 `ReduceSum`. Softmax, cross-entropy and AdamW are built the same way, so the compiler has one small set
-of things to get right, and a new device only has to run loops.
+of things to get right, and a new device only has to run loops. The Metal backend knows nothing about
+matmuls or softmax. Adding it changed no operator and no gradient.
 
 ### Fusion
 
@@ -104,26 +119,54 @@ for (int64_t v3 = start; v3 < end; v3++) {
 ```
 
 The result is built 4 rows by 16 columns at a time in `acc`. The bias and the activation are applied to
-each block before it is stored, so the plain matmul result never goes to memory. To see this for
-yourself, run `python examples/core_demo.py`.
+each block before it is stored, so the plain matmul result never goes to memory.
+
+For the GPU, the same loops become this. The two outer loops are gone, because each of the 262,144
+outputs gets a thread of its own, and `gid` says which one it is:
+
+```metal
+kernel void k0(device float *out [[buffer(0)]], device const float *in1 [[buffer(1)]],
+               device const float *in2 [[buffer(2)]], device const float *in3 [[buffer(3)]],
+               uint3 gid [[thread_position_in_grid]]) {
+    const int v1 = gid.x;
+    const int v0 = gid.y;
+    float acc = -0.0f;
+    for (int v2 = 0; v2 < 784; v2++) {
+        const float t0 = in1[784*v0 + v2];
+        const float t1 = in2[v1 + 256*v2];
+        acc = fma(t0, t1, acc);
+    }
+    const float t2 = in3[v1];
+    const float t3 = acc + t2;
+    const uchar t4 = 0.0f < t3;
+    const float t5 = t3 * 0.01f;
+    const float t6 = t4 ? t3 : t5;
+    out[256*v0 + v1] = t6;
+}
+```
+
+To see both for yourself, run `python examples/core_demo.py --device cpu`, or `--device metal`.
 
 ## Results
 
 The network from [`examples/tensorops/mnist.py`](examples/tensorops/mnist.py): 784-256-256-256-10, batches
-of 1024, AdamW. Measured on an Apple M5 Pro in December 2026, against PyTorch 2.15 on the same CPU.
+of 1024, AdamW. Measured on an Apple M5 Pro in December 2026, against PyTorch 2.15 on the same computer.
 
 | | One training step | Test accuracy after 100 epochs |
 |---|---|---|
-| **TensorOps** | **4.4 ms** | **88.67%** |
-| PyTorch, CPU | 2.3 ms | 88.65% |
+| **TensorOps, GPU** | **3.7 ms** | **88.65%** |
+| **TensorOps, CPU** | **4.3 ms** | **88.67%** |
+| PyTorch, GPU | 1.6 ms | not measured |
+| PyTorch, CPU | 2.0 ms | 88.65% |
 | TensorOps 1.0, OpenCL | about 510 ms | did not train |
 | TensorOps 1.0, MLX | about 650 ms | did not train |
 
 - Step times are medians, from setting the batch to reading the loss.
 - Accuracy is the mean of three seeds. Both libraries had the same starting weights and the same batches.
-- The first step also builds the program. It takes about 0.5 s the first time ever, and 30 ms once the
-  compiled program is on disk.
-- PyTorch is still about twice as fast. On a Mac it multiplies matrices with Apple's own Accelerate library.
+- The first step also builds the program. The first time ever, that takes about 0.6 s on the CPU and 0.14 s
+  on the GPU. Once the compiled program is on disk, it takes about 30 ms and 17 ms.
+- PyTorch is still about twice as fast. It uses Apple's own libraries to multiply matrices. TensorOps does
+  not use the GPU's special instructions for that yet.
 
 ```bash
 python examples/tensorops/mnist.py                 # 100 epochs; downloads MNIST the first time
@@ -131,6 +174,8 @@ python examples/tensorops/mnist.py --epochs 2
 python benchmarks/mnist_tensor.py --torch          # the step times
 python benchmarks/mnist_accuracy.py                # the accuracies; takes a few minutes
 ```
+
+All of them take `--device cpu` or `--device metal`.
 
 ## What is in it
 
@@ -145,7 +190,10 @@ python benchmarks/mnist_accuracy.py                # the accuracies; takes a few
 
 ## What does not work yet
 
-- **GPUs.** Metal is next. The compiler core does not depend on the device, but only the CPU has a backend.
+- **GPUs that are not Apple's.**
+- **Metal after a fork.** macOS does not allow it, so it raises an error. Start other processes with
+  `spawn`, or use the CPU in them.
+- **Numbers below 1.2e-38** can become 0 on the GPU.
 - **Convolutions, pooling, indexing and dropout.** So most ONNX models cannot be imported yet. An
   operator that is missing raises an error that names it.
 - **Matmuls on padded or gathered inputs** are correct but slow, because they miss the block layout above.
@@ -159,15 +207,20 @@ pip install maturin '.[test]'
 maturin develop --release              # again after every change in core/
 pytest                                 # the Python tests
 cargo test --release --manifest-path core/Cargo.toml
+cargo test --release --manifest-path core/Cargo.toml -- --include-ignored    # also those that need a GPU
 ```
+
+Without a GPU, `pytest` skips the Metal tests. With `TENSOROPS_REQUIRE_METAL=1` it fails instead.
 
 Every primitive is checked against a slow, simple interpreter, also on random graphs. Gradients, losses and
 optimisers are checked against PyTorch, and ONNX files against ONNX Runtime.
 
 | Setting | What it does |
 |---|---|
+| `TENSOROPS_DEVICE` | The default device: `cpu` or `metal`. |
+| `TENSOROPS_DEBUG` | `1` shows the time of each loop, `2` also how it was split, `3` also its code. |
 | `TENSOROPS_THREADS` | The number of threads. The default is one for each core. |
-| `TENSOROPS_CACHE` | The folder for compiled programs. |
+| `TENSOROPS_CACHE` | The folder for programs compiled for the CPU. |
 | `TENSOROPS_CC` | The C compiler to use in place of `clang`. |
 
 ## Credit
