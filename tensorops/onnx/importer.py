@@ -131,15 +131,19 @@ def _checked_steps(model, inputs):
     graph, problems = model.graph, []
     for v in inputs:
         if not v.type.HasField("tensor_type"):
-            problems.append(f"input {v.name!r}: a {v.type.WhichOneof('value') or 'value without a type'}")
+            problems.append(f"input {v.name!r}, a {v.type.WhichOneof('value') or 'value without a type'}")
             continue
-        _note(problems, f"input {v.name!r}", v.type.tensor_type.elem_type)
+        _note(problems, f"input {v.name!r} of", v.type.tensor_type.elem_type)
     for t in graph.initializer:
-        _note(problems, f"constant {t.name!r}", t.data_type)
+        _note(problems, f"constant {t.name!r} of", t.data_type)
     if graph.sparse_initializer:
         problems.append("sparse constants")
 
     steps = expand(model)
+    for node, _ in steps:
+        for a in node.attribute:
+            if a.name in ("to", "dtype") and a.i or a.HasField("t"):
+                _note(problems, f"{node.op_type} with", a.t.data_type if a.HasField("t") else a.i)
     for domain, name in sorted({(s.node.domain, s.node.op_type) for s in steps if find(*s) is None}):
         problems.append(f"operator {name}" if domain in STANDARD else f"operator {domain}.{name}")
     if problems:
@@ -151,7 +155,7 @@ def _note(problems, where, elem_type) -> None:
     try:
         type_name(elem_type)
     except UnsupportedOpError as e:
-        problems.append(f"{where}: {e}")
+        problems.append(f"{where} {e}")
 
 
 def import_onnx(model_or_path, *, device=None) -> OnnxModel:

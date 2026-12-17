@@ -97,7 +97,8 @@ def unsqueeze(call, x, axes=None):
 @operator("SpaceToDepth", since=1)
 def space_to_depth(call, x):
     (n, c, h, w), b = x.shape, call.get("blocksize")
-    x = apply("Permute", reshape(x, (n, c, h // b, b, w // b, b)), arg=(0, 3, 5, 1, 2, 4))
+    order = (0, 3, 5, 1, 2, 4) if call.get("mode", "DCR") == "DCR" else (0, 1, 3, 5, 2, 4)
+    x = apply("Permute", reshape(x, (n, c, h // b, b, w // b, b)), arg=order)
     return reshape(x, (n, c * b * b, h // b, w // b))
 
 

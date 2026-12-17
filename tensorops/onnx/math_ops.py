@@ -278,9 +278,18 @@ def power(call, a, b):
 @operator("BitShift", since=11)
 def shift(call, a, by):
     a, by = together(a, by)
-    powers = call.data(np.array([1 << i for i in range(32)], np.uint32))
-    powers = apply("Gather", powers, cast(by, "i64"), arg=0)  # Raises if a number is 32 or more.
-    return apply("Mul" if call.get("direction") == "LEFT" else "IDiv", a, powers)
+    dtype, zero = lazy.NUMPY_TYPES[a.dtype], like(0, a)
+    bits = 8 * dtype().itemsize
+    powers = call.data(np.left_shift(np.ones(bits, dtype), np.arange(bits, dtype=dtype)))
+    gone = either(less(by, zero), less(like(bits - 1, by), by))
+    powers = apply("Gather", powers, cast(where(gone, zero, by), "i64"), arg=0)
+    if call.get("direction") == "LEFT":
+        return where(gone, zero, mul(a, powers))
+    # The sign moves in from the left. Dividing rounds towards 0, so do it with the bits of a negative
+    # number inverted, which makes it positive.
+    sign = where(less(a, zero), like(-1, a), zero) if a.dtype != "u32" else zero
+    divided = apply("Xor", apply("IDiv", apply("Xor", a, sign), powers), sign)
+    return where(gone, sign, divided)
 
 
 # Any number of inputs

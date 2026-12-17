@@ -103,6 +103,12 @@ def test_types_we_do_not_have():
         import_onnx(proto)
 
 
+def test_a_type_named_in_a_node():
+    to = TensorProto.FLOAT16
+    with pytest.raises(UnsupportedOpError, match="Cast.*float16.*NonZero"):  # Before anything runs.
+        import_onnx(make([("Cast", "x", "z", {"to": to}), ("NonZero", "x", "y")], {"x": X}))
+
+
 def test_a_failed_call_leaves_the_model_usable():
     model = import_onnx(make([("Reshape", "x s", "y")], {"x": X, "s": ("i8", (2,))}))
     with pytest.raises(ShapeError):

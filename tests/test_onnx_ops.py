@@ -176,6 +176,21 @@ def test_bits_inverted():
         same(ours([("BitwiseNot", "x", "y")], {"x": x}, opset=18), ~x)
 
 
+def test_shifting_signed_bits():
+    for dtype, bits in [(np.int32, 32), (np.int64, 64)]:
+        x = np.array([5, -5, np.iinfo(dtype).min, np.iinfo(dtype).max], dtype)
+        for k in (0, 1, bits - 1):
+            by = np.full(4, k, dtype)
+            for direction, want in [("LEFT", np.left_shift), ("RIGHT", np.right_shift)]:
+                node = ("BitShift", "a b", "y", {"direction": direction})
+                same(ours([node], {"a": x, "b": by}, opset=28), want(x, by))
+        for k in (-1, bits):  # Every bit has gone, and only the sign is left.
+            by = np.full(4, k, dtype)
+            left, right = (("BitShift", "a b", "y", {"direction": d}) for d in ("LEFT", "RIGHT"))
+            same(ours([left], {"a": x, "b": by}, opset=28), np.zeros(4, dtype))
+            same(ours([right], {"a": x, "b": by}, opset=28), np.where(x < 0, -1, 0).astype(dtype))
+
+
 def test_shifting_bits():
     by = np.array([0, 1, 31, 4], np.uint32)
     for direction, want in [("LEFT", np.left_shift), ("RIGHT", np.right_shift)]:
@@ -416,7 +431,10 @@ def test_space_and_depth():
     x = np.arange(64, dtype=np.float32).reshape(1, 4, 4, 4)
     check([("SpaceToDepth", "x", "y", {"blocksize": 2})], {"x": x})
     for mode in ("DCR", "CRD"):
+        there = ("SpaceToDepth", "x", "z", {"blocksize": 2, "mode": mode})
+        back = ("DepthToSpace", "z", "y", {"blocksize": 2, "mode": mode})
         check([("DepthToSpace", "x", "y", {"blocksize": 2, "mode": mode})], {"x": x})
+        same(ours([there, back], {"x": x}, opset=28), x)
 
 
 # Constants
