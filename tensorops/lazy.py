@@ -29,7 +29,7 @@ NUMPY_TYPES = {
 }
 TYPE_NAMES = {np.dtype(v): k for k, v in NUMPY_TYPES.items()}
 
-UNARY = {"Exp", "Log", "Sin", "Sqrt", "Recip", "Trunc", "Detach"}
+UNARY = {"Exp", "Log", "Sin", "Sqrt", "Recip", "Trunc", "Detach", "Stored"}
 BINARY = {"Add", "Mul", "Max", "Div", "IDiv", "Mod", "Lt", "Ne", "And", "Or", "Xor"}
 REDUCE = {"ReduceSum", "ReduceMax", "ReduceProd"}
 
@@ -39,7 +39,7 @@ class ShapeError(ValueError, AssertionError):
 
 
 class Node:
-    """One step. `op` is a primitive of the core, or Data, Const or Grad.
+    """One step. `op` is a primitive of the core, or Data, Const, Grad or Stored.
 
     `device` is where it runs, by its name in the core. None means anywhere, for a constant or something
     made only of constants.
@@ -165,6 +165,12 @@ def detached(node):
     else:
         node.copies.append(weakref.ref(copy))
     return copy
+
+
+def in_memory(node):
+    """The same value, computed by a loop of its own and then read from memory. Normally a step joins the
+    loop that uses it, which is slower if that loop then reads its inputs in an awkward order."""
+    return node if node.array is not None or node.op == "Const" else apply("Stored", node)
 
 
 def apply(op, *src, arg=None):
@@ -299,6 +305,8 @@ def build(targets, device=None, plan=None):
                 for n in order:
                     if n.op == "Grad" and n.arg is node.arg:
                         ids[n] = by_input[n.src[1]]
+        elif node.op == "Stored":
+            ids[node] = ids[node.src[0]]
         else:
             arg = None if node.op == "Detach" else node.arg
             ids[node] = g.op(node.op, [ids[s] for s in node.src], arg)
@@ -333,6 +341,10 @@ def _realise_on(device, targets):
     for found in plan[2]:  # The plan already covers these, because the gradients need them.
         wanted += [n for n in (found.loss, *found.keep) if n.array is None]
     wanted += [n for n in plan[0] if n.op == "Detach" and n.arg == "store" and n.array is None]
+    # Targets always get a loop of their own. A gradient may compute a stored value again, so this must not
+    # leave out those that already have an array.
+    ready = plan[1]
+    wanted += [n for n in plan[0] if n.op == "Stored" and n not in ready and n.src[0] not in ready]
     wanted = list(dict.fromkeys(wanted))
     for node, array in zip(wanted, run_graph(*build(wanted, device, plan), device)):
         node.store(array)

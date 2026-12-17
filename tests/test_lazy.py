@@ -139,6 +139,56 @@ def test_same_expression_compiles_once():
     assert compile_count() == before
 
 
+def loops(runs):
+    return [g.kernel_count(targets, device=device) for g, targets, _, device in runs]
+
+
+def test_in_memory_gets_its_own_loop(runs):
+    x = data(X)
+    for change in (lambda n: n, lazy.in_memory):
+        around = change(apply("Pad", x, arg=((0, 0), (0, 0), (1, 1))))
+        wide = apply("Expand", apply("Reshape", around, arg=(2, 3, 6, 1)), arg=(2, 3, 6, 5))
+        assert read(total(wide)) == 5 * X.sum()
+    assert loops(runs) == [1, 2]
+
+
+def test_in_memory_passes_gradients(runs):
+    x = data(X)
+    kept = lazy.in_memory(apply("Mul", x, x))
+    loss = total(kept)
+    read(loss)
+    [grad] = Gradients(loss, [x], []).nodes()
+    np.testing.assert_array_equal(read(grad), 2 * X)
+    # It is stored again for the gradient, rather than worked out inside another loop.
+    y = apply("Exp", lazy.in_memory(apply("Mul", x, x)))
+    loss = total(y)
+    read(loss)
+    [grad] = Gradients(loss, [x], []).nodes()
+    read(grad)
+    assert len(runs[-1][1]) == 2
+
+
+def test_in_memory_follows_new_inputs():
+    def run(x):
+        return read(apply("Sin", lazy.in_memory(apply("Exp", data(x)))))
+
+    run(X)
+    before = compile_count()
+    np.testing.assert_allclose(run(-X), np.sin(np.exp(-X)), rtol=1e-5)
+    assert compile_count() == before
+
+
+def test_in_memory_of_data_is_free(runs):
+    x, two = data(X), const(2.0, (3,))
+    assert lazy.in_memory(x) is x
+    assert lazy.in_memory(two) is two
+    y = apply("Exp", x)
+    kept = lazy.in_memory(y)
+    realise([y])
+    read(apply("Add", kept, kept))
+    assert loops(runs) == [1, 1]
+
+
 def test_long_running_total():
     start = time.perf_counter()
     x = data(f32(1, 2))
