@@ -61,8 +61,9 @@ x = Tensor([1.0, 2.0], device="cpu")  # or "metal"
 print((x * 2).device)                 # TensorOpsDevice.CPU
 ```
 
-`x.to("metal")` moves a tensor, and setting `TENSOROPS_DEVICE=cpu` changes the default. Using tensors from
-two devices in one calculation is an error, because a hidden copy would only make it slow.
+Inside `with TensorContext(device="cpu"):`, new tensors go to the CPU. `x.to("metal")` moves a tensor, and
+setting `TENSOROPS_DEVICE=cpu` changes the default. Using tensors from two devices in one calculation is an
+error, because a hidden copy would only make it slow.
 
 ## How it works
 
@@ -193,7 +194,8 @@ All of them take `--device cpu` or `--device metal`.
 - **GPUs that are not Apple's.**
 - **Metal after a fork.** macOS does not allow it, so it raises an error. Start other processes with
   `spawn`, or use the CPU in them.
-- **Numbers below 1.2e-38** can become 0 on the GPU.
+- **Numbers below 1.2e-38** can become 0 on the GPU. So dividing by a number above 8.5e37 is wrong there.
+- **Loops over more than 4,294,967,295 elements** do not run on the GPU. They raise an error.
 - **Convolutions, pooling, indexing and dropout.** So most ONNX models cannot be imported yet. An
   operator that is missing raises an error that names it.
 - **Matmuls on padded or gathered inputs** are correct but slow, because they miss the block layout above.

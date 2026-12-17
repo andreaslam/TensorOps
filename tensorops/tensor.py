@@ -7,13 +7,14 @@ because the compiler core works them out from those nodes.
 
 from __future__ import annotations
 
+import copy
 import math
 import pickle
 
 import numpy as np
 
 from . import lazy
-from .device import usable
+from .device import TensorOpsDevice, usable
 from .lazy import Gradients, Node, ShapeError, apply, const, size
 
 
@@ -32,6 +33,30 @@ def _as_f32(values) -> np.ndarray:
     return out
 
 
+def _place(device) -> TensorOpsDevice:
+    """The device asked for, else that of the context we are in, else the default one."""
+    context = TensorContext.current_context
+    return context.device if device is None and context is not None else usable(device)
+
+
+class _Saved:
+    """Copies stay on their device. Whatever comes out of a file goes where new tensors go, because the
+    device it was saved on may not exist here."""
+
+    def __setstate__(self, state: dict) -> None:
+        self._restore(state, _place(None))
+
+    def __copy__(self):
+        new = type(self).__new__(type(self))
+        new._restore(self.__getstate__(), self.device)
+        return new
+
+    def __deepcopy__(self, memo: dict):
+        new = memo[id(self)] = type(self).__new__(type(self))
+        new._restore(copy.deepcopy(self.__getstate__(), memo), self.device)
+        return new
+
+
 def _save(thing, path) -> None:
     """Pickles first and only then opens the file, so a failure does not destroy an older one."""
     data = pickle.dumps(thing)
@@ -39,7 +64,7 @@ def _save(thing, path) -> None:
         f.write(data)
 
 
-class Tensor:
+class Tensor(_Saved):
     is_op = False
     live: Tensor | None = None  # See `_result_now`.
 
@@ -54,7 +79,7 @@ class Tensor:
         device=None,
     ) -> None:
         # enable_fusion, is_op and grad_tensor meant something to the old backends. They change nothing.
-        self.device = usable(device)
+        self.device = _place(device)
         values = _as_f32(values)
         self.node: Node = lazy.data(values if values.ndim else values.reshape(1), self.device.value)
         self.weight = weight
@@ -189,8 +214,7 @@ class Tensor:
         flags = f"requires_grad={self.requires_grad}, weight={self.weight}"
         return f"{type(self).__name__}(shape={self.shape}, {known}, {flags})"
 
-    # Saving. A file can be loaded where the device it was saved on does not exist, so everything goes to
-    # the default device.
+    # Saving and copying
 
     def __getstate__(self) -> dict:
         state = {k: v for k, v in self.__dict__.items() if k not in ("node", "grads")}
@@ -200,10 +224,10 @@ class Tensor:
             state["values"] = self.values
         return state
 
-    def __setstate__(self, state: dict) -> None:
+    def _restore(self, state: dict, device: TensorOpsDevice) -> None:
         number, values = state.pop("number", None), state.pop("values", None)
         self.__dict__.update(state)
-        self.device = usable(None)
+        self.device = device
         self.node = lazy.data(values, self.device.value) if number is None else const(number)
         self.grads = None
 
@@ -498,10 +522,6 @@ class OP(Tensor):
             # This can run again, and must then follow what its inputs are by that time.
             parents = [p.live if p.live is not None and p.live._is_now(p) else p for p in parents]
         self.parents = list(parents)
-        devices = {p.device for p in parents}
-        if len(devices) > 1:
-            raise lazy.mixed(type(self).__name__, devices)
-        [self.device] = devices
         self.weight = False
         self._grads = self._grads_from = None
         self.rebuild()
@@ -512,8 +532,13 @@ class OP(Tensor):
         raise NotImplementedError
 
     def rebuild(self) -> None:
-        """Computes this from what its inputs are now."""
+        """Computes this from what its inputs are now, on their device."""
         self.used = tuple(p.node for p in self.parents)
+        # A constant goes wherever the others are.
+        tied = {p.device for p, node in zip(self.parents, self.used) if node.device}
+        if len(tied) > 1:
+            raise lazy.mixed(type(self).__name__, tied)
+        [self.device] = tied or {self.parents[0].device}
         self.node = self.build(*self.used)
 
     @property
@@ -559,9 +584,9 @@ class OP(Tensor):
         left_out = {"_node": None, "used": (), "_grads": None, "_grads_from": None}
         return self.__dict__ | left_out
 
-    def __setstate__(self, state: dict) -> None:
+    def _restore(self, state: dict, device: TensorOpsDevice) -> None:
         self.__dict__.update(state)
-        self.device = usable(None)
+        self.device = device
 
 
 class UnaryOP(OP):
@@ -915,13 +940,16 @@ def _backward(outputs: list[Tensor], accumulate: bool) -> bool:
     return True
 
 
-class TensorContext:
-    """Remembers the operators used inside it, so that they can run again with new inputs."""
+class TensorContext(_Saved):
+    """Remembers the operators used inside it, so that they can run again with new inputs.
+
+    New tensors made inside it go to its device.
+    """
 
     current_context: TensorContext | None = None
 
     def __init__(self, device=None) -> None:
-        self.device = usable(device)
+        self.device = _place(device)
         self.reset()
         self._outer: list[TensorContext | None] = []
 
@@ -942,9 +970,9 @@ class TensorContext:
     def __getstate__(self) -> dict:
         return self.__dict__ | {"_outer": []}
 
-    def __setstate__(self, state: dict) -> None:
+    def _restore(self, state: dict, device: TensorOpsDevice) -> None:
         self.__dict__.update(state)
-        self.device = usable(None)
+        self.device = device
 
     def add_op(self, op: OP) -> None:
         self.ops.append(op)

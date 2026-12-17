@@ -1,14 +1,17 @@
 """TensorContext: build once, put new data in, run again."""
 
+import copy
 import pickle
 
 import numpy as np
 import pytest
 import torch
-from tensorops.tensorops_core import compile_count
+from gpu import DEVICES, needs_metal
+from tensorops.tensorops_core import compile_count, devices
 
+from tensorops.device import TensorOpsDevice, default
 from tensorops.lazy import ShapeError
-from tensorops.tensor import Tensor, TensorContext
+from tensorops.tensor import Tensor, TensorContext, zeros
 
 
 @pytest.mark.parametrize("read_first", [False, True])
@@ -147,3 +150,60 @@ def test_pickle_keeps_the_graph_working():
     x.values = [5.0, 6.0]
     context.forward()
     assert y.tolist() == [15, 18]
+
+
+@needs_metal
+def test_results_follow_inputs_to_another_device():
+    with TensorContext() as context:
+        x = Tensor([1.0, 2.0], device="metal")
+        w = Tensor([3.0, 4.0], device="metal", weight=True)
+        y = x * w
+        z = y + 1
+    x.to("cpu")
+    w.to("cpu")
+    context.forward()
+    assert y.device is z.device is TensorOpsDevice.CPU
+    assert (z + Tensor([1.0, 1.0], device="cpu")).tolist() == [5.0, 10.0]
+    with pytest.raises(ValueError, match="is on METAL, but the other is on CPU"):
+        Tensor([0.0, 0.0], device="metal").set(z)
+    context.backward()
+    assert w.grads.device is TensorOpsDevice.CPU
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_tensors_go_to_the_device_of_the_context(device):
+    other = "cpu" if device == "metal" else devices()[-1]
+    with TensorContext(device=device):
+        x = Tensor([1.0])
+        assert x.device.value == zeros((2,)).device.value == (x + 1).device.value == device
+        assert pickle.loads(pickle.dumps(x)).device.value == device
+        assert Tensor([1.0], device=other).device.value == other
+        with TensorContext(device=other):
+            assert Tensor([1.0]).device.value == other
+        assert Tensor([1.0]).device.value == device
+    assert Tensor([1.0]).device is default()
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_copies_stay_on_their_device(device):
+    with TensorContext(device=device) as context:
+        x = Tensor([1.0, 2.0])
+        y = x * 3
+    for made in (copy.copy, copy.deepcopy):
+        assert made(x).device.value == made(y).device.value == made(context).device.value == device
+        assert (x + made(x)).tolist() == [2.0, 4.0]
+        assert (y + made(y)).tolist() == [6.0, 12.0]
+    context2, x2, y2 = copy.deepcopy((context, x, y))
+    x2.values = [5.0, 6.0]
+    context2.forward()
+    assert y2.tolist() == [15.0, 18.0]
+    assert y.tolist() == [3.0, 6.0]
+
+
+@needs_metal
+def test_constants_go_wherever_the_others_are():
+    one = Tensor([2.0], device="cpu") ** 0
+    y = one + Tensor([3.0], device="metal")
+    assert y.device is TensorOpsDevice.METAL
+    assert y.tolist() == [4.0]
+    assert (one + Tensor([3.0], device="cpu")).tolist() == [4.0]
