@@ -1,16 +1,16 @@
-"""One neural network layer, from graph to fused C.
+"""One neural network layer, from graph to one fused loop.
 
-Builds leaky_relu(x @ w + b) out of small primitives, shows the C that the compiler writes for it,
-and checks the answer against NumPy. Run it with:
+Builds leaky_relu(x @ w + b) out of small primitives, shows the C or Metal code that the compiler writes
+for it, and checks the answer against NumPy. Run it with:
 
-    .venv/bin/python examples/core_demo.py
+    .venv/bin/python examples/core_demo.py --device cpu
 """
 
-import statistics
+import argparse
 import time
 
 import numpy as np
-from tensorops.tensorops_core import Array, Graph
+from tensorops.tensorops_core import Array, Graph, devices
 
 BATCH, INPUTS, OUTPUTS = 1024, 784, 256
 
@@ -40,6 +40,9 @@ def layer(g, x, w, b):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--device", choices=devices(), default="cpu")
+    device = parser.parse_args().device
     g = Graph()
     buffers = [g.buffer(s, "f32") for s in ([BATCH, INPUTS], [INPUTS, OUTPUTS], [OUTPUTS])]
     y = layer(g, *buffers)
@@ -49,21 +52,22 @@ def main():
     t = x @ w + b
     expected = np.where(t > 0, t, t * 0.01)
 
-    print(g.source([y]))
-    arrays = {node: Array(list(a.shape), "f32") for node, a in zip(buffers, (x, w, b))}
+    print(g.source([y], device=device))
+    arrays = {node: Array(list(a.shape), "f32", device) for node, a in zip(buffers, (x, w, b))}
     for array, values in zip(arrays.values(), (x, w, b)):
         array.write(values)
     for fuse in (True, False):
-        g.run_arrays([y], arrays, fuse=fuse)  # Compiles, so that the timing below does not.
+        g.run_arrays([y], arrays, fuse=fuse, device=device)  # Compiles, so that the timing below does not.
         times = []
-        for _ in range(50):
+        for _ in range(200):
             start = time.perf_counter()
-            (out,) = g.run_arrays([y], arrays, fuse=fuse)
+            (out,) = g.run_arrays([y], arrays, fuse=fuse, device=device)
             times.append((time.perf_counter() - start) * 1000)
-        ms = statistics.median(times)
+        ms = min(times)  # The GPU is slow until it has woken up.
         error = np.abs(np.frombuffer(out.read(), np.float32).reshape(expected.shape) - expected).max()
         name = "fused" if fuse else "not fused"
-        print(f"{name:>9}: {g.kernel_count([y], fuse=fuse)} kernel(s), {ms:.2f} ms, largest error {error:.1e}")
+        kernels = g.kernel_count([y], fuse=fuse, device=device)
+        print(f"{name:>9}: {kernels} kernel(s), {ms:.2f} ms, largest error {error:.1e}")
 
 
 if __name__ == "__main__":

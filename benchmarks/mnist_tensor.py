@@ -4,7 +4,7 @@ The step goes from putting the batch in to reading the loss. The data is random,
 matters here. `mnist_step.py` times the same step built straight from primitives, so the difference is
 what the Tensor API costs. Run it with:
 
-    .venv/bin/python benchmarks/mnist_tensor.py --steps 100 --torch
+    .venv/bin/python benchmarks/mnist_tensor.py --steps 100 --device metal --torch
 """
 
 import argparse
@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 
 from tensorops import lazy
+from tensorops.device import usable
 from tensorops.loss import CrossEntropyLoss
 from tensorops.optim import AdamW
 
@@ -43,18 +44,18 @@ def timed(step, steps):
     )
 
 
-def ours(images, labels, steps):
+def ours(images, labels, steps, device):
     mnist = example()
-    model = mnist.MNISTModel(2, 256, CrossEntropyLoss(), batch_size=BATCH)
+    model = mnist.MNISTModel(2, 256, CrossEntropyLoss(), batch_size=BATCH, device=device)
     mnist.init_model_params(model)
     optim = AdamW(model.get_weights(), lr=2e-4, weight_decay=0.01)
     inputs, wanted = model.model_input_layer.layer_input_tensors, mnist.one_hot(labels)
 
     in_core, real = [], lazy.run_graph
 
-    def timed_core(g, targets, arrays):
+    def timed_core(*args):
         start = time.perf_counter()
-        out = real(g, targets, arrays)
+        out = real(*args)
         in_core.append(1000 * (time.perf_counter() - start))
         return out
 
@@ -65,30 +66,34 @@ def ours(images, labels, steps):
         model.backward(device_optim=optim)
         return model.loss.item()
 
+    print(f"TensorOps on {device.value}:")
     lazy.run_graph = timed_core
     timed(step, steps)
     lazy.run_graph = real
     print(f"of that, the core takes a median of {statistics.median(in_core[1:] or in_core):.2f} ms")
 
 
-def pytorch(images, labels, steps):
+def pytorch(images, labels, steps, device):
     import torch
 
     sizes = [784, 256, 256, 256, 10]
     layers = []
     for a, b in zip(sizes, sizes[1:]):
         layers += [torch.nn.Linear(a, b), torch.nn.LeakyReLU()]
-    model = torch.nn.Sequential(*layers)
+    model = torch.nn.Sequential(*layers).to(device)
     optim = torch.optim.AdamW(model.parameters(), lr=2e-4, weight_decay=0.01)
 
     def step():
-        loss = torch.nn.functional.cross_entropy(model(torch.tensor(images)), torch.tensor(labels))
+        x, y = torch.tensor(images, device=device), torch.tensor(labels, device=device)
+        loss = torch.nn.functional.cross_entropy(model(x), y)
         optim.zero_grad()
         loss.backward()
         optim.step()
+        if device == "mps":
+            torch.mps.synchronize()  # Otherwise the weights may still be changing.
         return loss.item()
 
-    print("PyTorch on the CPU:")
+    print(f"PyTorch on {device}:")
     timed(step, steps)
 
 
@@ -96,12 +101,14 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--torch", action="store_true", help="also time PyTorch")
+    parser.add_argument("--device", help="cpu or metal; the GPU if there is one")
     args = parser.parse_args()
+    device = usable(args.device)
     rng = np.random.default_rng(0)
     images, labels = rng.random((BATCH, 784), np.float32), rng.integers(0, 10, BATCH)
-    ours(images, labels, args.steps)
+    ours(images, labels, args.steps, device)
     if args.torch:
-        pytorch(images, labels, args.steps)
+        pytorch(images, labels, args.steps, {"cpu": "cpu", "metal": "mps"}[device.value])
 
 
 if __name__ == "__main__":

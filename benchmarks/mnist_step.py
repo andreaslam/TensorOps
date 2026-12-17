@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass
 
 import numpy as np
-from tensorops.tensorops_core import Array, Graph
+from tensorops.tensorops_core import Array, Graph, devices
 
 BATCH = 1024
 SIZES = [784, 256, 256, 256, 10]
@@ -130,23 +130,23 @@ def corrections(step, t):
     }
 
 
-def on_device(values):
-    array = Array(list(values.shape), "f32")
+def on_device(values, device):
+    array = Array(list(values.shape), "f32", device)
     array.write(values)
     return array
 
 
-def train(steps):
+def train(steps, device="cpu"):
     """Yields the loss and the seconds taken by each step, from loading the batch to reading the loss."""
     step = build_step()
     data = {**starting_data(step), **corrections(step, 1)}
-    arrays = {n: on_device(values) for n, values in data.items()}
+    arrays = {n: on_device(values, device) for n, values in data.items()}
     for t in range(1, steps + 1):
         start = time.perf_counter()
         step = build_step()  # As a Python Tensor library would.
         for n, values in {step.x: data[step.x], step.y: data[step.y], **corrections(step, t)}.items():
             arrays[n].write(values)
-        loss, *_ = step.graph.run_arrays(step.targets, arrays)
+        loss, *_ = step.graph.run_arrays(step.targets, arrays, device=device)
         loss = float(np.frombuffer(loss.read(), np.float32)[0])
         yield loss, time.perf_counter() - start
 
@@ -154,10 +154,11 @@ def train(steps):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--steps", type=int, default=50)
-    steps = parser.parse_args().steps
+    parser.add_argument("--device", choices=devices(), default=devices()[-1])
+    args = parser.parse_args()
     step = build_step()
-    print(f"{step.graph.kernel_count(step.targets)} kernels")
-    losses, times = zip(*train(steps))
+    print(f"{step.graph.kernel_count(step.targets, device=args.device)} kernels on {args.device}")
+    losses, times = zip(*train(args.steps, args.device))
     ms = [1000 * t for t in times]
     print(f"first step {ms[0]:.1f} ms, loss {losses[0]:.4f}")
     later = ms[1:] or ms

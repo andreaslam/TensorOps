@@ -8,7 +8,9 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
+from gpu import DEVICES
 from tensorops.tensorops_core import compile_count
 
 from tensorops import lazy
@@ -26,9 +28,10 @@ def load_example():
     return module
 
 
-def test_first_ten_losses_match_pytorch(monkeypatch):
+@pytest.mark.parametrize("device", DEVICES)
+def test_first_ten_losses_match_pytorch(monkeypatch, device):
     mnist = load_example()
-    model = mnist.MNISTModel(2, 256, CrossEntropyLoss(), batch_size=1024)
+    model = mnist.MNISTModel(2, 256, CrossEntropyLoss(), batch_size=1024, device=device)
     mnist.init_model_params(model, seed=42)
     optim = AdamW(model.get_weights(), lr=2e-4, weight_decay=0.01)
     params = [torch.tensor(np.array(w.values), requires_grad=True) for w in model.weights]
@@ -39,9 +42,10 @@ def test_first_ten_losses_match_pytorch(monkeypatch):
     images, labels = rng.random((2048, 784), np.float32), rng.integers(0, 10, 2048)
     kernels, real = [], lazy.run_graph
 
-    def counted(g, targets, arrays, device):
+    def counted(g, targets, arrays, where):
+        assert where == device
         kernels.append(g.kernel_count(targets, device=device))
-        return real(g, targets, arrays, device)
+        return real(g, targets, arrays, where)
 
     monkeypatch.setattr(lazy, "run_graph", counted)
     compiled, same_shuffle = [], np.random.default_rng(1)

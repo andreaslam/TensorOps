@@ -1,8 +1,9 @@
 """Trains the MNIST example and the same network in PyTorch, and compares their test accuracy.
 
-Both start from the same weights and see the same batches in the same order. Run it with:
+PyTorch runs on the CPU. Both start from the same weights and see the same batches in the same order.
+Run it with:
 
-    .venv/bin/python benchmarks/mnist_accuracy.py --epochs 100 --seeds 42 43 44
+    .venv/bin/python benchmarks/mnist_accuracy.py --device metal --epochs 100 --seeds 42 43 44
 """
 
 import argparse
@@ -12,6 +13,7 @@ import numpy as np
 import torch
 from mnist_tensor import BATCH, example
 
+from tensorops.device import usable
 from tensorops.loss import CrossEntropyLoss
 from tensorops.optim import AdamW
 
@@ -41,12 +43,14 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44])
+    parser.add_argument("--device", help="cpu or metal; the GPU if there is one")
     args = parser.parse_args()
+    device = usable(args.device)
     mnist = example()
     (images, labels), (test_images, test_labels) = mnist.load_mnist()
     results = []
     for seed in args.seeds:
-        model = mnist.MNISTModel(2, 256, CrossEntropyLoss(), batch_size=BATCH)
+        model = mnist.MNISTModel(2, 256, CrossEntropyLoss(), batch_size=BATCH, device=device)
         mnist.init_model_params(model, seed=seed)
         start = [np.array(w.values) for w in model.weights]
 

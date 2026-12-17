@@ -11,7 +11,7 @@ from urllib.request import urlretrieve
 
 import numpy as np
 
-from tensorops.device import TensorOpsDevice
+from tensorops.device import usable
 from tensorops.loss import CrossEntropyLoss
 from tensorops.optim import AdamW
 from tensorops.tensor import LeakyReLU
@@ -221,13 +221,15 @@ def main():
     parser.add_argument("--smoke", action="store_true", help="one tiny step, without downloading MNIST")
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--device", help="cpu or metal; the GPU if there is one")
     args = parser.parse_args()
+    device = usable(args.device)
     if args.smoke:
-        run_smoke_test(TensorOpsDevice.CPU)
+        run_smoke_test(device)
         return
 
     (train_images, train_labels), (test_images, test_labels) = load_mnist()
-    model = MNISTModel(2, 256, CrossEntropyLoss(), batch_size=BATCH_SIZE)
+    model = MNISTModel(2, 256, CrossEntropyLoss(), batch_size=BATCH_SIZE, device=device)
     init_model_params(model, seed=args.seed)
     optim = AdamW(model.get_weights(), lr=2e-4, weight_decay=0.01)
     rng = np.random.default_rng(args.seed)

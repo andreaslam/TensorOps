@@ -29,6 +29,7 @@ enum Same {
     ZerosEqual,
     /// Within a small fraction, or 1e-6 for small numbers: when two nearly equal numbers are subtracted,
     /// only rounding errors are left. Metal turns numbers below `f32::MIN_POSITIVE` into 0.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Close,
 }
 

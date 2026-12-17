@@ -1,13 +1,14 @@
 """Times the three kinds of matrix multiply in a training step, beside NumPy's.
 
-.venv/bin/python benchmarks/matmul.py
+.venv/bin/python benchmarks/matmul.py --device cpu
 """
 
+import argparse
 import time
 
 import numpy as np
 from mnist_step import Ops, on_device
-from tensorops.tensorops_core import Graph
+from tensorops.tensorops_core import Graph, devices
 
 
 def transposed(g, x):
@@ -33,14 +34,17 @@ def fastest(f, repeats=10):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--device", choices=devices(), default=devices()[-1])
+    device = parser.parse_args().device
     rng = np.random.default_rng(0)
     for name, shape_a, shape_b, turn_a, turn_b in CASES:
         g = Graph()
         a, b = g.buffer(list(shape_a), "f32"), g.buffer(list(shape_b), "f32")
         x, y = (rng.uniform(-1, 1, s).astype(np.float32) for s in (shape_a, shape_b))
         product = Ops(g).matmul(transposed(g, a) if turn_a else a, transposed(g, b) if turn_b else b)
-        arrays = {a: on_device(x), b: on_device(y)}
-        ours = fastest(lambda: g.run_arrays([product], arrays))
+        arrays = {a: on_device(x, device), b: on_device(y, device)}
+        ours = fastest(lambda: g.run_arrays([product], arrays, device=device))
         left, right = x.T if turn_a else x, y.T if turn_b else y
         numpy = fastest(lambda: left @ right)
         work = 2 * left.shape[0] * left.shape[1] * right.shape[1] / 1e6
