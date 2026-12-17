@@ -14,7 +14,7 @@ does not call a library for the maths. It writes down what you asked for, joins 
 together, writes C or Metal code for them, compiles it, and runs it on every CPU core or on the GPU.
 
 A whole MNIST training step (the network, the loss, the gradients and the AdamW update) becomes one
-program of 57 loops. It takes about 3.7 ms on the GPU of a Mac and 4.3 ms on its CPU.
+program of 57 loops. It takes about 3.9 ms on the GPU of a Mac and 4.4 ms on its CPU.
 
 ## Quick start
 
@@ -155,8 +155,8 @@ of 1024, AdamW. Measured on an Apple M5 Pro in December 2026, against PyTorch 2.
 
 | | One training step | Test accuracy after 100 epochs |
 |---|---|---|
-| **TensorOps, GPU** | **3.7 ms** | **88.65%** |
-| **TensorOps, CPU** | **4.3 ms** | **88.67%** |
+| **TensorOps, GPU** | **3.9 ms** | **88.65%** |
+| **TensorOps, CPU** | **4.4 ms** | **88.67%** |
 | PyTorch, GPU | 1.6 ms | not measured |
 | PyTorch, CPU | 2.0 ms | 88.65% |
 | TensorOps 1.0, OpenCL | about 510 ms | did not train |
