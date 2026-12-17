@@ -561,6 +561,8 @@ fn after_fork() {
 
 #[pymodule]
 fn tensorops_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // Makes this the process that owns Metal, before anyone can fork it.
+    let _ = MetalDevice::check_process();
     if cfg!(unix) {
         let (before, after) = (wrap_pyfunction!(before_fork, m)?, wrap_pyfunction!(after_fork, m)?);
         let hooks = [("before", &before), ("after_in_parent", &after), ("after_in_child", &after)];

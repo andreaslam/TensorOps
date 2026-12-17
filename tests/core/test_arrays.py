@@ -2,6 +2,8 @@
 
 import gc
 import os
+import subprocess
+import sys
 import threading
 import time
 
@@ -268,6 +270,31 @@ def test_memory_stays_flat_on_metal():
     print((used(3000) - before) / 1e6)
     """
     assert float(in_new_process(code)) < 100
+
+
+@needs_metal
+@needs_metal
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_a_child_forked_before_metal_was_used_gets_the_cpu():
+    """The compiler that macOS provides for Metal cannot be reached from a forked child."""
+    # Not `in_new_process`, which uses Metal while it imports the helpers.
+    code = """
+import os, signal
+from tensorops.tensorops_core import Array, devices
+child = os.fork()
+if child == 0:
+    signal.alarm(10)  # Ends the child if it hangs.
+    if devices() != ["cpu"]:
+        os._exit(1)
+    try:
+        Array([1], "f32", "metal")
+    except RuntimeError as e:
+        os._exit(0 if "forked" in str(e) else 2)
+    os._exit(3)
+assert os.waitpid(child, 0)[1] == 0
+assert devices() == ["cpu", "metal"]
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=60)
 
 
 @needs_metal
