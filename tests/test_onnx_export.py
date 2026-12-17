@@ -1,20 +1,20 @@
-"""ONNX export and import, checked with ONNX Runtime, and pictures of graphs."""
+"""ONNX export, checked with ONNX Runtime and by loading it back, and pictures of graphs."""
 
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
 
 onnx = pytest.importorskip("onnx")
 ort = pytest.importorskip("onnxruntime")
-from onnx import TensorProto, helper, numpy_helper
 
 from tensorops import lazy
 from tensorops.loss import MSELoss
+from tensorops.onnx import export_onnx, import_onnx
 from tensorops.tensor import Max, Min, Tensor, leaky_relu
 from tensorops.utils.models import SequentialModel
-from tensorops.utils.onnx_exporter import export_onnx, import_onnx
 
 X = np.array([[0.5, -1.0, 2.0], [1.5, 0.25, -0.5]], np.float32)
 
@@ -87,58 +87,6 @@ def test_each_op(name, opset):
     check_round_trip(export_onnx(out, inputs=x, opset_version=opset), X, out.values)
 
 
-def make(nodes, initializers=(), in_shape=(2, 3), out_shape=None, opset=17):
-    graph = helper.make_graph(
-        nodes,
-        "test",
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT, in_shape)],
-        [helper.make_tensor_value_info("y", TensorProto.FLOAT, out_shape)],
-        initializer=[numpy_helper.from_array(np.asarray(v), k) for k, v in dict(initializers).items()],
-    )
-    proto = helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)])
-    proto.ir_version = 8
-    return proto
-
-
-B = np.arange(12, dtype=np.float32).reshape(4, 3) / 10
-IMPORTS = {
-    "gemm": make(
-        [helper.make_node("Gemm", ["x", "b", "c"], ["y"], alpha=0.5, beta=2.0, transB=1)],
-        {"b": B, "c": np.ones(4, np.float32)},
-    ),
-    "softmax, negative axis": make([helper.make_node("Softmax", ["x"], ["y"], axis=-2)]),
-    "softmax, default axis": make([helper.make_node("Softmax", ["x"], ["y"])], in_shape=(1, 2, 3)),
-    "softmax, old opset": make([helper.make_node("Softmax", ["x"], ["y"], axis=1)], opset=11),
-    "sum, negative axis": make([helper.make_node("ReduceSum", ["x", "a"], ["y"])], {"a": np.array([-1])}),
-    "sum of everything": make([helper.make_node("ReduceSum", ["x"], ["y"], keepdims=0)]),
-    "max, two axes": make([helper.make_node("ReduceMax", ["x"], ["y"], axes=[0, -1], keepdims=1)]),
-    "reshape, copied size": make([helper.make_node("Reshape", ["x", "s"], ["y"])], {"s": np.array([0, -1, 1])}),
-    "expand, kept size": make([helper.make_node("Expand", ["x", "s"], ["y"])], {"s": np.array([4, 1, 1])}),
-    "unsqueeze": make([helper.make_node("Unsqueeze", ["x", "a"], ["y"])], {"a": np.array([-1, 0])}),
-    "squeeze": make([helper.make_node("Squeeze", ["x", "a"], ["y"])], {"a": np.array([-3])}, in_shape=(1, 2, 3)),
-    "transpose": make([helper.make_node("Transpose", ["x"], ["y"])]),
-}
-
-
-@pytest.mark.parametrize("name", IMPORTS)
-def test_import(name):
-    proto = IMPORTS[name]
-    shape = [d.dim_value for d in proto.graph.input[0].type.tensor_type.shape.dim]
-    x = X.reshape(shape)
-    want = run_onnx(proto, x)
-    got = import_onnx(proto)(x)
-    assert got.shape == want.shape
-    np.testing.assert_allclose(got.values, want, rtol=1e-5)
-
-
-def test_unknown_ops_are_named():
-    with pytest.raises(NotImplementedError, match="Erf"):
-        import_onnx(make([helper.make_node("Erf", ["x"], ["y"])]))
-    old = make([helper.make_node("Softmax", ["x"], ["y"], axis=1)], in_shape=(1, 2, 3), opset=11)
-    with pytest.raises(NotImplementedError, match="Softmax"):
-        import_onnx(old)
-
-
 def test_picture_of_a_graph(tmp_path, monkeypatch):
     pytest.importorskip("matplotlib").use("Agg")
     from tensorops.utils.tensorutils import visualise_graph
@@ -157,7 +105,7 @@ for name in ("onnx", "matplotlib", "networkx", "torch"):
     sys.modules[name] = None
 from tensorops.tensor import Tensor
 import tensorops.optim, tensorops.loss, tensorops.utils.models, tensorops.utils.tensorutils
-from tensorops.utils.onnx_exporter import export_onnx
+from tensorops.onnx import export_onnx
 assert (Tensor([1.0]) + 1).item() == 2
 try:
     export_onnx(Tensor([1.0]) + 1)
@@ -170,16 +118,43 @@ else:
     assert done.returncode == 0, done.stderr
 
 
-def test_imported_results_stay_and_are_never_stale():
-    model = import_onnx(make([helper.make_node("Exp", ["x"], ["y"])]))
-    shape = model.inputs[0].shape
-    first = model(np.zeros(shape), execute=False)
-    second = model(np.ones(shape), execute=False)
-    np.testing.assert_allclose(first.values, np.ones(shape))
-    np.testing.assert_allclose(second.values, np.full(shape, np.e), rtol=1e-6)
-
-
 def test_a_detached_result_is_not_exported_as_a_constant():
     x = Tensor([1.0, 2.0])
     with pytest.raises(NotImplementedError, match="detach"):
         export_onnx((x * 2).detach() + x, inputs=x)
+
+
+def test_names_that_clash():
+    """Names we make up must not be the ones the user picked."""
+    a, b = Tensor(X), Tensor(X + 1)
+    weight = Tensor([2.0, 3.0, 4.0], requires_grad=False)
+    out = (a * weight + b).tanh()
+    names = ["val_0", "const_0"]
+    proto = export_onnx(out, inputs=[a, b], input_names=names, output_names=["val_1"])
+    onnx.checker.check_model(proto, full_check=True)
+    np.testing.assert_allclose(run_onnx(proto, X, X + 1), out.values, rtol=1e-5)
+    np.testing.assert_allclose(import_onnx(proto)([X, X + 1]).values, out.values, rtol=1e-5)
+
+
+def test_the_same_name_twice_raises():
+    a, b = Tensor(X), Tensor(X)
+    with pytest.raises(ValueError, match="'x'"):
+        export_onnx(a + b, inputs=[a, b], input_names=["x", "x"])
+    with pytest.raises(ValueError, match="'x'"):
+        export_onnx(a + b, inputs=[a, b], input_names=["x", "z"], output_names=["x"])
+
+
+def test_matmul_stays_one_operator():
+    x = Tensor(X)
+    proto = export_onnx(x @ Tensor(X.T, requires_grad=False), inputs=x)
+    assert [node.op_type for node in proto.graph.node] == ["MatMul"]
+
+
+def test_mnist_example_exports(tmp_path):
+    path = tmp_path / "mnist.onnx"
+    example = Path(__file__).parents[1] / "examples" / "tensorops" / "mnist.py"
+    command = [sys.executable, str(example), "--smoke", "--onnx", str(path)]
+    done = subprocess.run(command, capture_output=True, text=True, cwd=tmp_path)
+    assert done.returncode == 0, done.stderr
+    assert float(done.stdout.split("ONNX Runtime: ")[1].split()[0]) < 1e-5
+    assert {node.op_type for node in onnx.load(path).graph.node} == {"MatMul", "Add", "LeakyRelu"}

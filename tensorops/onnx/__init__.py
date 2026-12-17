@@ -1,4 +1,4 @@
-"""Loads models from ONNX files.
+"""Saves models as ONNX files, and loads them.
 
 ONNX is a common file format for neural networks: a list of named operators with their constants. Each
 operator we know is a small function in `math_ops`, `shape_ops` or `reduce_ops`, which builds it from the
@@ -8,11 +8,15 @@ replaces them by that definition. Whatever is left raises an error with its name
 
 from .registry import UnsupportedOpError
 
-__all__ = ["OnnxModel", "UnsupportedOpError", "import_onnx"]
+__all__ = ["OnnxModel", "UnsupportedOpError", "export_onnx", "import_onnx"]
 
 
 def __getattr__(name):
     # Loaded when first used, so that `import tensorops.onnx` works without the onnx package.
+    if name == "export_onnx":
+        from .exporter import export_onnx
+
+        return export_onnx
     if name in ("OnnxModel", "import_onnx"):
         from . import importer
 

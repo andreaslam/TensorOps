@@ -142,20 +142,42 @@ def train(model, optim, images, labels, epochs, rng):
             yield epoch, batch, model.loss
 
 
-def accuracy(model, images, labels):
-    """The share of images that the model gets right."""
+def accuracy(model, images, labels, run=None):
+    """The share of images that the model gets right. `run` can be another form of the same model."""
     model.eval()
+    run = run or model
     correct = 0
     for start in range(0, len(images), model.batch_size):
         batch = images[start : start + model.batch_size]
         full = np.zeros((model.batch_size, images.shape[1]), np.float32)
         full[: len(batch)] = batch
-        predicted = model(full).argmax(1).values[: len(batch)]
+        predicted = run(full).argmax(1).values[: len(batch)]
         correct += int((predicted == labels[start : start + len(batch)]).sum())
     return correct / len(images)
 
 
-def run_smoke_test(device):
+def save_onnx(model, path, device):
+    """Saves the model, loads it back, and compares it with ONNX Runtime if that is installed."""
+    from tensorops.onnx import export_onnx, import_onnx
+
+    model.eval()
+    export_onnx(model, path)
+    print(f"Saved {path}")
+    loaded = import_onnx(path, device=device)
+    try:
+        import onnxruntime
+    except ImportError:
+        return loaded
+    shape = model.model_input_layer.layer_input_tensors.shape
+    x = np.random.default_rng(0).random(shape, np.float32)
+    session = onnxruntime.InferenceSession(path, providers=["CPUExecutionProvider"])
+    [theirs] = session.run(None, {session.get_inputs()[0].name: x})
+    far = np.abs(loaded(x).values - theirs).max() / np.abs(theirs).max()
+    print(f"Largest relative difference from ONNX Runtime: {far:.1e}")
+    return loaded
+
+
+def run_smoke_test(device, onnx_path=None):
     """Run a deterministic two-sample training step without downloading MNIST."""
     random.seed(42)
     x = [
@@ -214,6 +236,8 @@ def run_smoke_test(device):
             sort_keys=True,
         )
     )
+    if onnx_path:
+        save_onnx(model, onnx_path, device)
 
 
 def main():
@@ -222,10 +246,11 @@ def main():
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", help="cpu or metal; the GPU if there is one")
+    parser.add_argument("--onnx", metavar="FILE", help="save the trained model, and test what was saved")
     args = parser.parse_args()
     device = usable(args.device)
     if args.smoke:
-        run_smoke_test(device)
+        run_smoke_test(device, args.onnx)
         return
 
     (train_images, train_labels), (test_images, test_labels) = load_mnist()
@@ -239,6 +264,9 @@ def main():
                 print(f"Epoch {epoch + 1}")
             print(f"Loss: {loss.item():.4f}")
     print(f"Test Accuracy: {accuracy(model, test_images, test_labels):.4f}")
+    if args.onnx:
+        loaded = save_onnx(model, args.onnx, device)
+        print(f"Test Accuracy of the saved model: {accuracy(model, test_images, test_labels, loaded):.4f}")
 
 
 if __name__ == "__main__":
