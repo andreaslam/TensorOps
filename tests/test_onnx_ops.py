@@ -252,3 +252,195 @@ def test_matmul_keeps_its_fast_layout():
         g, targets, _ = build([out])
         sources.append(g.source(targets, device="cpu"))
     assert sources[0] == sources[1]
+
+
+# Shapes
+
+CUBE = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+
+
+def test_shape_and_size():
+    check([("Shape", "x", "y")], {"x": CUBE})
+    check([("Shape", "x", "y", {"start": 1, "end": -1})], {"x": CUBE})
+    check([("Shape", "x", "y", {"start": -2})], {"x": CUBE})
+    check([("Size", "x", "y")], {"x": CUBE})
+
+
+@pytest.mark.parametrize("shape", [[4, 6], [0, -1], [2, 0, 4, 1], [-1]])
+def test_reshape(shape):
+    check([("Reshape", "x s", "y")], {"x": CUBE}, constants={"s": np.array(shape)})
+
+
+def test_reshape_zero_means_zero():
+    x = np.zeros((0, 3), np.float32)
+    check([("Reshape", "x s", "y", {"allowzero": 1})], {"x": x}, constants={"s": np.array([3, 0])})
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2, 3, -1])
+def test_flatten(axis):
+    check([("Flatten", "x", "y", {"axis": axis})], {"x": CUBE})
+
+
+def test_transpose_and_expand():
+    check([("Transpose", "x", "y")], {"x": CUBE})
+    check([("Transpose", "x", "y", {"perm": [1, 2, 0]})], {"x": CUBE})
+    check([("Expand", "x s", "y")], {"x": CUBE[:, :1]}, constants={"s": np.array([5, 1, 3, 1])})
+    check([("Expand", "x s", "y")], {"x": CUBE}, constants={"s": np.array([3, 1])})
+
+
+def test_squeeze_and_unsqueeze():
+    x = CUBE.reshape(1, 2, 1, 12)
+    check([("Squeeze", "x", "y")], {"x": x})
+    for axes in ([0], [-2], [0, 2]):
+        check([("Squeeze", "x a", "y")], {"x": x}, constants={"a": np.array(axes)})
+        check([("Unsqueeze", "x a", "y")], {"x": CUBE}, constants={"a": np.array(axes)})
+        check([("Squeeze", "x", "y", {"axes": axes})], {"x": x}, opset=12)
+    check([("Unsqueeze", "x", "y", {"axes": [0, 2]})], {"x": CUBE}, opset=12)
+    with pytest.raises(ValueError, match="Squeeze"):
+        ours([("Squeeze", "x a", "y")], {"x": x}, constants={"a": np.array([1])})
+
+
+def test_concat():
+    parts = {"a": CUBE, "b": CUBE[:, :1] + 100, "c": CUBE[:, :0]}
+    check([("Concat", "a b c", "y", {"axis": 1})], parts)
+    check([("Concat", "a a", "y", {"axis": -1})], {"a": B})
+    check([("Concat", "a", "y", {"axis": 0})], {"a": I})
+    with pytest.raises(ValueError, match="Concat"):
+        ours([("Concat", "a b", "y", {"axis": 0})], {"a": CUBE, "b": CUBE[:, :1]})
+
+
+def test_concat_keeps_infinity_and_nan():
+    x = np.array([np.inf, np.nan, -0.0], np.float32)
+    out = check([("Concat", "a a", "y", {"axis": 0})], {"a": x})
+    assert np.signbit(out[2])
+
+
+def test_split():
+    x = np.arange(14, dtype=np.float32).reshape(2, 7)
+    check([("Split", "x s", "a b c", {"axis": 1})], {"x": x}, ("a", "b", "c"), {"s": np.array([2, 0, 5])})
+    check([("Split", "x", "a b c", {"axis": -1, "num_outputs": 3})], {"x": x}, ("a", "b", "c"), opset=18)
+    check([("Split", "x", "a b")], {"x": x}, ("a", "b"))
+    check([("Split", "x", "a b", {"axis": 1, "split": [3, 4]})], {"x": x}, ("a", "b"), opset=12)
+
+
+def slices():
+    yield [1], [3], [0], None
+    yield [0, 1], [2, 1000], [0, 2], [1, 2]
+    yield [-1], [-1000], [2], [-1]
+    yield [3], [0], [2], [-2]
+    yield [-3], [-1], [-1], None
+    yield [2], [1], [1], None
+    yield [0, 0, 1], [1, 2, 3], None, None
+    yield [1000], [-(2**63)], [1], [-1]
+    yield [0], [2**63 - 1], [1], [3]
+    yield [-1000], [-1000], [1], [-1]
+
+
+@pytest.mark.parametrize("starts, ends, axes, steps", slices())
+def test_slice(starts, ends, axes, steps):
+    given = {"s": starts, "e": ends, "a": axes, "k": steps}
+    constants = {k: np.array(v) for k, v in given.items() if v is not None}
+    names = " ".join(k if v is not None else "-" for k, v in given.items())
+    check([("Slice", f"x {names}", "y")], {"x": CUBE}, constants=constants)
+
+
+@pytest.mark.parametrize("mode", ["constant", "reflect", "edge", "wrap"])
+def test_pad(mode):
+    opset = 19 if mode == "wrap" else 17
+    for pads in ([0, 1, 2, 0, 2, 1], [0, 0, 3, 0, 1, 0]):
+        check([("Pad", "x p", "y", {"mode": mode})], {"x": CUBE}, constants={"p": np.array(pads)}, opset=opset)
+
+
+def test_pad_settings():
+    value = {"p": np.array([0, 1, 0, 1, 0, 0]), "v": np.float32(2.5)}
+    check([("Pad", "x p v", "y")], {"x": CUBE}, constants=value)
+    check([("Pad", "x p", "y")], {"x": CUBE}, constants={"p": np.array([0, -1, 2, 0, 1, -3])})
+    some = {"p": np.array([1, 2]), "a": np.array([-1])}
+    check([("Pad", "x p - a", "y")], {"x": CUBE}, constants=some, opset=18)
+    check([("Pad", "x p v", "y")], {"x": I}, constants={"p": np.array([1, 0, 0, 1]), "v": np.int32(7)})
+
+
+def test_tile():
+    check([("Tile", "x r", "y")], {"x": CUBE}, constants={"r": np.array([2, 1, 3])})
+    check([("Tile", "x r", "y")], {"x": CUBE}, constants={"r": np.array([1, 0, 1])})
+
+
+@pytest.mark.parametrize("axis", [0, 1, -1])
+def test_gather(axis):
+    for at in (np.array([[0, 1], [-1, 0]]), np.array(1), np.array([1, 1, 0], np.int32)):
+        check([("Gather", "x i", "y", {"axis": axis})], {"x": CUBE, "i": at})
+
+
+def test_gather_out_of_range_raises():
+    for at in ([2], [-3]):
+        with pytest.raises(Exception, match="index|range"):
+            ours([("Gather", "x i", "y")], {"x": CUBE, "i": np.array(at)})
+
+
+def test_gather_elements():
+    at = np.array([[[0, 2, 1, -1]], [[1, 0, -3, 2]]])
+    check([("GatherElements", "x i", "y", {"axis": 1})], {"x": CUBE, "i": at})
+    check([("GatherElements", "x i", "y", {"axis": 2})], {"x": CUBE, "i": at[:, :, :2]})
+
+
+def test_an_index_outside_its_own_axis_raises():
+    """Even if it would be a place in the next row."""
+    for op, at in [("GatherElements", [[3]]), ("GatherND", [[0, 4]]), ("GatherND", [[0, -5]])]:
+        with pytest.raises(Exception, match="index|range"):
+            ours([(op, "x i", "y", {"axis": 1} if op == "GatherElements" else {})], {"x": F[:, :3], "i": np.array(at)})
+
+
+def test_gather_nd():
+    check([("GatherND", "x i", "y")], {"x": CUBE, "i": np.array([[0, 1], [1, -1]])})
+    check([("GatherND", "x i", "y")], {"x": CUBE, "i": np.array([[[0, 1, 2]], [[1, 2, 3]]])})
+    check([("GatherND", "x i", "y", {"batch_dims": 1})], {"x": CUBE, "i": np.array([[1], [2]])})
+
+
+def test_triangles_and_diagonals():
+    for upper in (0, 1):
+        for k in (-1, 0, 2):
+            check([("Trilu", "x k", "y", {"upper": upper})], {"x": CUBE}, constants={"k": np.array(k)})
+        check([("Trilu", "x", "y", {"upper": upper})], {"x": CUBE})
+    for k in (-1, 0, 2):
+        check([("EyeLike", "x", "y", {"k": k})], {"x": F})
+    check([("EyeLike", "x", "y", {"dtype": TensorProto.INT64})], {"x": F})
+
+
+def test_one_hot():
+    values, at = np.array([-1.0, 5.0], np.float32), np.array([[0, 2], [-1, 9]])
+    for axis in (-1, 0, 1):
+        check([("OneHot", "i d v", "y", {"axis": axis})], {"i": at, "v": values}, constants={"d": np.array([3])})
+
+
+def test_space_and_depth():
+    x = np.arange(64, dtype=np.float32).reshape(1, 4, 4, 4)
+    check([("SpaceToDepth", "x", "y", {"blocksize": 2})], {"x": x})
+    for mode in ("DCR", "CRD"):
+        check([("DepthToSpace", "x", "y", {"blocksize": 2, "mode": mode})], {"x": x})
+
+
+# Constants
+
+
+def test_constant_settings():
+    for settings in ({"value_float": 1.5}, {"value_floats": [1.0, 2.0]}, {"value_int": 3}, {"value_ints": [3, 4]}):
+        check([("Constant", "", "y", settings)], {"x": F})
+    with pytest.raises(UnsupportedOpError, match="Constant.*value_string"):
+        ours([("Constant", "", "y", {"value_string": "hi"})], {"x": F})
+
+
+def test_constant_of_shape():
+    from onnx import helper
+
+    seven = helper.make_tensor("v", TensorProto.INT64, [1], [7])
+    for settings in ({}, {"value": seven}):
+        check([("ConstantOfShape", "s", "y", settings)], {"s": np.array([2, 0, 3])})
+        check([("ConstantOfShape", "s", "y", settings)], {"s": np.array([2, 3])})
+        check([("ConstantOfShape", "s", "y", settings)], {"s": np.array([], np.int64)})
+
+
+def test_range():
+    for start, stop, step in [(1, 10, 3), (10, 1, -4), (0, 0, 1)]:
+        for dtype in (np.int64, np.float32):
+            names = {"a": dtype(start), "b": dtype(stop), "c": dtype(step)}
+            check([("Range", "a b c", "y")], {"x": F}, constants=names)

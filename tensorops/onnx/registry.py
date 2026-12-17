@@ -85,5 +85,10 @@ class Call:
             return lazy.const(values.item(), values.shape, lazy.TYPE_NAMES[values.dtype])
         return lazy.data(values, self.device)
 
+    def array(self, tensor) -> np.ndarray:
+        """The numbers of a constant in the file."""
+        type_name(tensor.data_type)
+        return onnx().numpy_helper.to_array(tensor)
+
     def unsupported(self, what) -> UnsupportedOpError:
         return UnsupportedOpError(f"ONNX import does not support {self.op} with {what}")

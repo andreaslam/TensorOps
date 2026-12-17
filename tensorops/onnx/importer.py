@@ -34,7 +34,7 @@ class OnnxModel:
         self._values = {"": None}
         maker = Call(onnx().NodeProto(op_type="Constant"), opset_of(model), self.device.value)
         for name, t in constants.items():
-            self._values[name] = maker.data(onnx().numpy_helper.to_array(t))
+            self._values[name] = maker.data(maker.array(t))
         self._run_constant_part(maker)
 
     def _run_constant_part(self, maker) -> None:
