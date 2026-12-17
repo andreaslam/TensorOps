@@ -115,6 +115,7 @@ impl Language for C {
 }
 
 fn kernel(nest: &LoopNest, exact: bool) -> String {
+    assert_eq!(nest.team, 1, "teams are for the GPU");
     // There is a running total for each position of the block, and for each lane.
     let passes = nest.reduce.iter().flat_map(|r| &r.passes);
     let lanes = passes.filter_map(|p| p.lanes.as_ref()).map(|l| l.size).max().unwrap_or(1);

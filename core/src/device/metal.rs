@@ -7,6 +7,7 @@ use crate::codegen::metal::{grid, metal_source, ERROR_SLOT};
 use crate::device::{kernel_error, BufferId, Device};
 use crate::error::{Error, Result};
 use crate::lower::LoopNest;
+use crate::team::{team_up, TeamRules};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSError, NSString};
@@ -26,6 +27,9 @@ extern "C" {}
 
 /// How many rows of a thread group to ask for. Taller groups are no faster, and flat ones are slower.
 const GROUP_HEIGHT: usize = 8;
+
+/// One team keeps a large part of the GPU busy, and 2,048 outputs do so without teams.
+const TEAMS: TeamRules = TeamRules { size: 256, max_outputs: 2048, min_steps: 256, exact: false };
 
 struct Memory {
     buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -49,6 +53,8 @@ struct Kernel {
     slots: Vec<usize>,
     threads: MTLSize,
     group: MTLSize,
+    /// Whether `threads` counts whole groups, each working on one sum.
+    teams: bool,
 }
 
 pub struct MetalProgram {
@@ -132,7 +138,9 @@ impl MetalDevice {
             .map_err(|e| Error::Runtime(format!("cannot prepare kernel {name}: {}", message(&e))))?;
         let [width, height, depth] = grid(nest);
         let most = pipeline.maxTotalThreadsPerThreadgroup();
-        let group = if height == 1 && depth == 1 {
+        let group = if nest.team > 1 {
+            MTLSize { width: nest.team, height: 1, depth: 1 }
+        } else if height == 1 && depth == 1 {
             MTLSize { width: most, height: 1, depth: 1 }
         } else {
             let width = pipeline.threadExecutionWidth();
@@ -144,6 +152,7 @@ impl MetalDevice {
             slots: nest.bufs.iter().map(|b| b.slot).collect(),
             threads: MTLSize { width, height, depth },
             group,
+            teams: nest.team > 1,
         })
     }
 }
@@ -190,9 +199,13 @@ impl Device for MetalDevice {
         Ok(())
     }
 
+    fn optimise(&self, nest: LoopNest) -> Vec<LoopNest> {
+        vec![team_up(nest, &TeamRules { exact: self.exact, ..TEAMS })]
+    }
+
     fn describe(&self, nest: &LoopNest) -> String {
         let [width, height, depth] = grid(nest);
-        format!("threads {width}x{height}x{depth}")
+        format!("threads {width}x{height}x{depth}, team {}", nest.team)
     }
 
     fn source(&self, nests: &[LoopNest]) -> String {
@@ -239,7 +252,11 @@ impl Device for MetalDevice {
                     let offset = i * size_of::<c_int>();
                     encoder.setBuffer_offset_atIndex(Some(&exe.errors.buffer), offset, ERROR_SLOT);
                 }
-                encoder.dispatchThreads_threadsPerThreadgroup(kernel.threads, kernel.group);
+                if kernel.teams {
+                    encoder.dispatchThreadgroups_threadsPerThreadgroup(kernel.threads, kernel.group);
+                } else {
+                    encoder.dispatchThreads_threadsPerThreadgroup(kernel.threads, kernel.group);
+                }
             }
             encoder.endEncoding();
             commands.commit();
@@ -266,7 +283,7 @@ mod tests {
     use super::*;
     use crate::device::checks::{device_checks, i64s, list, run, same, small_layer};
     use crate::dtype::{DType, Scalar};
-    use crate::graph::{BinaryOp, Graph, UnaryOp};
+    use crate::graph::{BinaryOp, Graph, ReduceOp, UnaryOp};
     use crate::interp::{eval, HostTensor};
     use crate::program::{Options, Program};
     use std::collections::HashMap;
@@ -382,5 +399,64 @@ mod tests {
         let Err(e) = gpu().build("kernel void k0() { nonsense; }") else { panic!() };
         let m = e.to_string();
         assert!(m.contains("kernel void k0()") && m.contains("undeclared identifier"), "{m}");
+    }
+
+    #[test]
+    #[ignore = "needs a Metal GPU"]
+    fn long_reduces_match_the_interpreter() {
+        use ReduceOp::*;
+        const N: usize = 100_003;
+        let d = gpu();
+        let mut g = Graph::new();
+        let x = g.buffer(&[N], DType::F32).unwrap();
+        let wide = g.buffer(&[3, N / 3], DType::I32).unwrap();
+        let targets = [
+            g.reduce(Sum, x, &[0]).unwrap(),
+            g.reduce(Max, x, &[0]).unwrap(),
+            g.reduce(Prod, x, &[0]).unwrap(),
+            g.reduce(Sum, wide, &[0, 1]).unwrap(),
+            g.reduce(Prod, wide, &[1]).unwrap(),
+        ];
+        // Whole numbers, so that rounding plays no part. The product is of 1s, a few 2s and one -1.
+        let mut values: Vec<f32> = (0..N).map(|i| if i % 9001 == 5 { 2.0 } else { 1.0 }).collect();
+        values[77_777] = -1.0;
+        let whole = (0..N / 3 * 3).map(|i| Scalar::I32(i as i32 * 7919 | 1)).collect();
+        let inputs = HashMap::from([
+            (0, HostTensor::f32s(&[N], &values)),
+            (1, HostTensor { dtype: DType::I32, shape: vec![3, N / 3], data: whole }),
+        ]);
+        let want = eval(&g, &targets, &inputs).unwrap();
+        let p = Program::compile(&d, &mut g, &targets, &Options { fuse: true, debug: 0 }).unwrap();
+        assert_eq!(p.source().matches("threadgroup_barrier(").count(), 5, "{}", p.source());
+        assert_eq!(p.run(&d, &inputs).unwrap(), want);
+    }
+
+    #[test]
+    #[ignore = "needs a Metal GPU"]
+    fn nan_wins_a_long_maximum_from_anywhere() {
+        let d = gpu();
+        let mut g = Graph::new();
+        let x = g.buffer(&[5000], DType::F32).unwrap();
+        let y = g.reduce(ReduceOp::Max, x, &[0]).unwrap();
+        for at in [0, 255, 256, 2500, 4999] {
+            let mut values = vec![1.0; 5000];
+            values[at] = f32::NAN;
+            let got = run(&d, &g, &[y], &[HostTensor::f32s(&[5000], &values)]).unwrap();
+            assert!(matches!(got[0].data[0], Scalar::F32(v) if v.is_nan()), "{at}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a Metal GPU"]
+    fn a_bad_index_inside_a_long_sum_is_an_error() {
+        let mut g = Graph::new();
+        let x = g.buffer(&[5], DType::F32).unwrap();
+        let at = g.buffer(&[5000], DType::I64).unwrap();
+        let taken = g.gather(x, 0, at).unwrap();
+        let y = g.reduce(ReduceOp::Sum, taken, &[0]).unwrap();
+        let mut index = vec![1; 5000];
+        index[2600] = 5;
+        let r = run(&gpu(), &g, &[y], &[HostTensor::f32s(&[5], &[1.0; 5]), i64s(&index)]);
+        assert!(matches!(&r, Err(Error::Runtime(m)) if m.contains("out of range")), "{r:?}");
     }
 }

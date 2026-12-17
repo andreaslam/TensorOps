@@ -1,12 +1,14 @@
 //! Printing loop nests as Metal, Apple's language for the GPU.
 //!
 //! The outer loops of a C kernel run one after another. Here they disappear: every position of those
-//! loops is a thread of its own, and the GPU says which one through `gid`.
+//! loops is a thread of its own, and the GPU says which one through `gid`. With a team, it is a group of
+//! threads, and `member` says which one of the group.
 
 use super::printer::{used_helpers, Language, Printer, BAD_INDEX};
 use crate::dtype::{DType, Scalar};
 use crate::graph::UnaryOp;
 use crate::lower::{expressions, Expr, LoopNest, LoopVar, NestBuf};
+use crate::scalar_ops::step_op;
 
 /// Where a kernel reports an error. The data uses the slots before this one.
 pub const ERROR_SLOT: usize = 30;
@@ -66,7 +68,7 @@ fn thread_loops(nest: &LoopNest) -> Vec<&LoopVar> {
     nest.loops.iter().filter(|l| l.size != 1).collect()
 }
 
-/// How many threads run a nest: the last loop, the one before it, and all the others together.
+/// How many threads, or teams of them, run a nest: the last loop, the one before it, and all the others together.
 pub fn grid(nest: &LoopNest) -> [usize; 3] {
     let mut sizes = thread_loops(nest).into_iter().rev().map(|l| l.size);
     [sizes.next().unwrap_or(1), sizes.next().unwrap_or(1), sizes.product()]
@@ -165,16 +167,36 @@ fn kernel(nest: &LoopNest, exact: bool) -> String {
     let metal = Metal { index_type: if fits_i32(nest) { "int" } else { "long" } };
     let mut p = Printer::new(&metal, "acc".into());
     print_position(&mut p, nest, &metal);
+    let team = nest.team;
     if let Some(r) = &nest.reduce {
-        p.line(&format!("{} acc = {};", metal.type_name(r.start.dtype()), metal.literal(r.start)));
+        let (dtype, index) = (r.start.dtype(), metal.index_type);
+        let ty = metal.type_name(dtype);
+        if team > 1 {
+            p.line(&format!("threadgroup {ty} part[{team}];"));
+        }
+        p.line(&format!("{ty} acc = {};", metal.literal(r.start)));
         for pass in &r.passes {
             assert!(pass.lanes.is_none(), "lanes are for the CPU");
-            p.open_loops(&pass.loops);
+            match pass.loops.split_first() {
+                Some((LoopVar { id, size }, rest)) if team > 1 => {
+                    p.open(&format!("for ({index} v{id} = member; v{id} < {size}; v{id} += {team})"));
+                    p.open_loops(rest);
+                }
+                _ => p.open_loops(&pass.loops),
+            }
             p.push_scope();
             let next = p.add_to_total(r.op, "acc", &pass.value, exact);
             p.line(&format!("acc = {next};"));
             p.pop_scope();
             p.close(pass.loops.len());
+        }
+        if team > 1 {
+            // Everyone hands in a part, and the first thread adds them up.
+            p.line("part[member] = acc;");
+            p.line("threadgroup_barrier(mem_flags::mem_threadgroup);");
+            p.line("if (member != 0) return;");
+            let sum = p.binary(step_op(r.op), dtype, "acc", "part[i]");
+            p.line(&format!("for (int i = 1; i < {team}; i++) acc = {sum};"));
         }
     }
     let value = p.value(&nest.value);
@@ -187,8 +209,15 @@ fn kernel(nest: &LoopNest, exact: bool) -> String {
     if p.text.contains("(error, ") {
         parameters.push(format!("device atomic_int *error [[buffer({ERROR_SLOT})]]"));
     }
-    parameters.push("uint3 gid [[thread_position_in_grid]]".into());
-    format!("kernel void {}({}) {{\n{}}}\n", nest.name, parameters.join(", "), p.text)
+    let mut attribute = String::new();
+    if team > 1 {
+        parameters.push("uint3 gid [[threadgroup_position_in_grid]]".into());
+        parameters.push("uint member [[thread_index_in_threadgroup]]".into());
+        attribute = format!("[[max_total_threads_per_threadgroup({team})]]\n");
+    } else {
+        parameters.push("uint3 gid [[thread_position_in_grid]]".into());
+    }
+    format!("{attribute}kernel void {}({}) {{\n{}}}\n", nest.name, parameters.join(", "), p.text)
 }
 
 /// Turns the number of a thread back into loop variables.

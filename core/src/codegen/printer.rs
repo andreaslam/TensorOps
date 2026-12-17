@@ -93,7 +93,12 @@ impl<'a> Printer<'a> {
 
     pub fn open_loop(&mut self, id: u32, start: &str, end: &str) {
         let ty = self.language.index_type();
-        self.line(&format!("for ({ty} v{id} = {start}; v{id} < {end}; v{id}++) {{"));
+        self.open(&format!("for ({ty} v{id} = {start}; v{id} < {end}; v{id}++)"));
+    }
+
+    /// Opens a brace after `start`, such as a loop.
+    pub fn open(&mut self, start: &str) {
+        self.line(&format!("{start} {{"));
         self.depth += 1;
     }
 

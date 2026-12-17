@@ -58,6 +58,7 @@ pub fn run(d: &impl Device, g: &Graph, targets: &[NodeId], inputs: &[HostTensor]
     };
     let nests: Vec<_> = (0..s.kernels.len())
         .map(|i| lower(g, &s.kernels[i], &format!("k{i}"), inputs.len() + i, &slot_of))
+        .flat_map(|nest| d.optimise(nest))
         .collect();
     let exe = d.compile(&nests)?;
     let mut buffers = vec![];

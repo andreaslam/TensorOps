@@ -171,6 +171,7 @@ fn replace(nest: &LoopNest, id: u32, new: LoopVar, at: &Idx) -> LoopNest {
         reduce,
         store_at: nest.store_at.substitute(id, at),
         value: change.expr(&nest.value),
+        team: nest.team,
         next_var: nest.next_var + 2,
     }
 }

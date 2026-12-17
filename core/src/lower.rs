@@ -132,6 +132,9 @@ pub struct LoopNest {
     pub reduce: Option<ReduceNest>,
     pub store_at: Idx,
     pub value: ExprRef,
+    /// How many GPU threads share the first loop of the reduce. Each adds up its own part. 1 means that
+    /// nothing is shared.
+    pub team: usize,
     /// The first number that no variable uses yet.
     pub next_var: u32,
 }
@@ -183,6 +186,7 @@ pub fn lower(
         reduce: state.reduce,
         store_at: flatten(&root.shape, &at),
         value,
+        team: 1,
         next_var: state.next_var,
     }
 }
