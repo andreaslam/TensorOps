@@ -257,5 +257,46 @@ class AdamW(Adam):
         return _add(p, _scale(_times(p, numbers["lr"]), -self.weight_decay)), g
 
 
+class Adadelta(Optim):
+    """Scales each step by the size of earlier steps, divided by the size of earlier gradients."""
+
+    def __init__(
+        self,
+        parameters: list[Tensor],
+        lr: float = 1.0,
+        maximise: bool = False,
+        rho: float = 0.9,
+        eps: float = 1e-6,
+        weight_decay: float = 0.0,
+        *,
+        grad_clip_norm: float | None = None,
+        grad_clip_value: float | None = None,
+    ) -> None:
+        super().__init__(parameters, lr, maximise, weight_decay, grad_clip_norm, grad_clip_value)
+        self.rho = rho
+        self.eps = eps
+        # Running means of the squares.
+        self.gradients: dict[Tensor, Tensor | None] = {p: None for p in self.parameters}
+        self.changes: dict[Tensor, Tensor | None] = {p: None for p in self.parameters}
+
+    def state(self):
+        return [self.gradients, self.changes]
+
+    def numbers(self, step):
+        return {"lr": self.lr}
+
+    def update(self, p, g, state, numbers):
+        if self.weight_decay:
+            g = _add(g, _scale(p, self.weight_decay))
+
+        def mean(old, new):
+            return _add(_scale(old, self.rho), _scale(apply("Mul", new, new), 1 - self.rho))
+
+        gradients = mean(state[0], g)
+        sizes = [apply("Sqrt", _shift(x, self.eps)) for x in (state[1], gradients)]
+        change = apply("Mul", apply("Div", *sizes), g)
+        return _add(p, _scale(_times(change, numbers["lr"]), -1.0)), [gradients, mean(state[1], change)]
+
+
 # The old backend had a second AdamW that ran on the GPU. Now every optimiser runs on the device.
 AdamWDevice = AdamW

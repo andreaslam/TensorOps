@@ -10,7 +10,7 @@ from tensorops.tensorops_core import compile_count
 
 from tensorops import lazy
 from tensorops.device import TensorOpsDevice, default
-from tensorops.optim import SGD, Adam, AdamW, AdamWDevice
+from tensorops.optim import SGD, Adadelta, Adam, AdamW, AdamWDevice
 from tensorops.tensor import Tensor, TensorContext
 
 START = [
@@ -65,6 +65,11 @@ def check(params, torch_params):
         {"amsgrads": True},
         {"maximise": True, "weight_decay": 0.1},
         {"betas": (0.5, 0.6), "eps": 1e-3},
+    )]
+    + [(Adadelta, torch.optim.Adadelta, o) for o in (
+        {},
+        {"weight_decay": 0.1, "maximise": True},
+        {"rho": 0.5, "eps": 1e-3},
     )],
 )
 def test_five_steps(ours_class, torch_class, options):
@@ -101,6 +106,7 @@ def test_clipping(how, limit):
 @pytest.mark.parametrize("make", [
     lambda p: SGD(p, lr=0.0123, momentum=0.9, dampening=0.3),
     lambda p: AdamW(p, lr=0.0123, weight_decay=0.01),
+    lambda p: Adadelta(p, lr=0.0123, weight_decay=0.01),
 ])
 def test_only_the_first_step_compiles(make):
     params = weights()

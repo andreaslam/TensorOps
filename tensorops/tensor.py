@@ -13,7 +13,7 @@ import pickle
 
 import numpy as np
 
-from . import lazy, windows
+from . import lazy, rng, windows
 from .device import TensorOpsDevice, usable
 from .lazy import Gradients, Node, ShapeError, apply, const, size
 
@@ -913,6 +913,27 @@ class AveragePool(WindowOP):
     def look(self, x, **settings):
         dilation = (1,) * len(settings["window"])
         return windows.average_pool(x, dilation=dilation, count_padding=True, **settings)
+
+
+class Dropout(OP):
+    """While training, sets each element to 0 with this probability, at random, and scales up the others to
+    make up for it. Each run of the context drops others."""
+
+    def __init__(self, x: Tensor, rate: float = 0.5) -> None:
+        if not 0 <= rate <= 1:
+            raise ValueError(f"Dropout: the rate must be from 0 to 1, not {rate}")
+        self.rate = float(rate)
+        self.training = True  # `Model.eval` switches this off.
+        super().__init__(x)
+
+    def build(self, x):
+        if not self.training or self.rate == 0:
+            return x
+        bits = rng.random_bits(x.shape, self.device.value)
+        limit = min(round((1 - self.rate) * 2**32), 2**32 - 1)
+        kept = apply("Lt", bits, const(limit, x.shape, "u32"))
+        larger = _scale(x, 1 / (1 - self.rate) if self.rate < 1 else 0.0)
+        return apply("Where", kept, larger, const(0.0, x.shape))
 
 
 class StopGrad(OP):

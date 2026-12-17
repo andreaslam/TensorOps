@@ -39,7 +39,7 @@ class ShapeError(ValueError, AssertionError):
 
 
 class Node:
-    """One step. `op` is a primitive of the core, or Data, Const, Grad or Stored.
+    """One step. `op` is a primitive of the core, or Data, Const, Range, Grad or Stored.
 
     `device` is where it runs, by its name in the core. None means anywhere, for a constant or something
     made only of constants.
@@ -154,6 +154,11 @@ def const(value, shape=(), dtype="f32"):
     """One number, repeated to fill the shape. It becomes part of the program, so a number that changes
     all the time should be `data` instead."""
     return Node("Const", (), value, tuple(shape), dtype, None)
+
+
+def arange(n, dtype):
+    """0, 1, 2 and so on, up to n - 1."""
+    return Node("Range", (), n, (n,), dtype, None)
 
 
 def detached(node):
@@ -298,6 +303,8 @@ def build(targets, device=None, plan=None):
             if node.shape:
                 i = g.op("Expand", [g.op("Reshape", [i], [1] * len(node.shape))], node.shape)
             ids[node] = i
+        elif node.op == "Range":
+            ids[node] = g.range(node.arg, node.dtype)
         elif node.op == "Grad":
             if node not in ids:
                 found = g.grad(ids[node.arg.loss], [ids[w] for w in node.arg.wrt])

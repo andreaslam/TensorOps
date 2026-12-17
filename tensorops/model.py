@@ -16,7 +16,7 @@ import numpy as np
 
 from .lazy import ShapeError
 from .loss import Loss
-from .tensor import Tensor, TensorContext, _backward, _save
+from .tensor import Dropout, Tensor, TensorContext, _backward, _save
 
 
 def _give(placeholder: Tensor, new) -> None:
@@ -108,13 +108,19 @@ class Model(ABC):
         return Tensor(zeros, requires_grad=False, device=self.context.device)
 
     def eval(self) -> None:
-        """Stops training: `backward()` gives the weights no gradients."""
-        for weight in self.weights:
-            weight.requires_grad = False
+        """Stops training: `backward()` gives the weights no gradients, and dropout does nothing from the
+        next run on."""
+        self._set_training(False)
 
     def train(self) -> None:
+        self._set_training(True)
+
+    def _set_training(self, training: bool) -> None:
         for weight in self.weights:
-            weight.requires_grad = True
+            weight.requires_grad = training
+        for op in self.context:
+            if isinstance(op, Dropout):
+                op.training = training
 
     def backward(self, *, accumulate: bool = False, device_optim=None) -> None:
         """Finds the gradients of the last loss. With an optimiser, also takes one step."""
