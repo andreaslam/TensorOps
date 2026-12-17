@@ -17,6 +17,8 @@ from .tensorops_core import Array, Graph
 
 # A longer chain of waiting steps is computed as it grows, because compiling time grows with its square.
 MAX_PENDING = 1000
+# How many numbers a calculation may involve for `known` to leave it to the interpreter.
+SMALL = 10_000
 
 NUMPY_TYPES = {
     "f32": np.float32,
@@ -334,6 +336,20 @@ def _realise_on(device, targets):
     wanted = list(dict.fromkeys(wanted))
     for node, array in zip(wanted, run_graph(*build(wanted, device, plan), device)):
         node.store(array)
+
+
+def known(node):
+    """The value, for code that needs the numbers themselves, such as a shape that a model computes. A small
+    calculation runs in the interpreter, because compiling takes far longer than adding up a few numbers."""
+    if node.array is None and node.op != "Const":
+        plan = _plan([node])
+        if sum(size(n.shape) for n in plan[0]) <= SMALL:
+            g, targets, arrays = build([node], plan=plan)
+            inputs = {i: bytes(a.read()) for i, a in arrays.items()}
+            [out] = g.run(targets, inputs, device="interp")[0]
+            values = np.frombuffer(out, NUMPY_TYPES[node.dtype]).reshape(node.shape)
+            node.store(data(values, node.device).array)
+    return read(node)
 
 
 def read(node):
