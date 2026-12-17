@@ -14,7 +14,7 @@ does not call a library for the maths. It writes down what you asked for, joins 
 together, writes C or Metal code for them, compiles it, and runs it on every CPU core or on the GPU.
 
 A whole MNIST training step (the network, the loss, the gradients and the AdamW update) becomes one
-program of 57 loops. It takes about 3.9 ms on the GPU of a Mac and 4.4 ms on its CPU.
+program of 57 loops. It takes about 3.4 ms on the GPU of a Mac and 4.3 ms on its CPU.
 
 ## Quick start
 
@@ -170,7 +170,8 @@ print(model(np.ones((2, 3))).values)  # [[0.25 0.25 0.25 0.25] [0.25 0.25 0.25 0
 ONNX comes with tests for each of its operators. The importer passes **1,010 of the 1,884**, with no wrong
 answers, on the CPU and on the GPU (`onnx` 1.23.2, December 2026). Of the other 874, 541 need types or
 control flow that TensorOps leaves out, 51 use an opset before 12, and 282 need an operator or a setting
-that is still missing. The importer then raises one error that lists what it lacks, before anything runs.
+that is still missing. A missing operator or type raises an error before anything runs, and one error lists
+them all. A setting that is missing raises one when you call the model.
 
 Each operator is a short Python function that builds it from the primitives, so it runs on every device.
 Many operators need no code at all, because ONNX defines them with simpler ones:
@@ -189,8 +190,8 @@ of 1024, AdamW. Measured on an Apple M5 Pro in December 2026, against PyTorch 2.
 
 | | One training step | Test accuracy after 100 epochs |
 |---|---|---|
-| **TensorOps, GPU** | **3.9 ms** | **88.65%** |
-| **TensorOps, CPU** | **4.4 ms** | **88.67%** |
+| **TensorOps, GPU** | **3.4 ms** | **88.65%** |
+| **TensorOps, CPU** | **4.3 ms** | **88.67%** |
 | PyTorch, GPU | 1.6 ms | not measured |
 | PyTorch, CPU | 2.0 ms | 88.65% |
 | TensorOps 1.0, OpenCL | about 510 ms | did not train |
@@ -228,7 +229,7 @@ All of them take `--device cpu` or `--device metal`.
 - **GPUs that are not Apple's.**
 - **Metal after a fork.** macOS does not allow it, so it raises an error. Start other processes with
   `spawn`, or use the CPU in them.
-- **Numbers below 1.2e-38** can become 0 on the GPU. So dividing by a number above 8.5e37 is wrong there.
+- **Numbers below 1.2e-38** can become 0 on the GPU.
 - **Loops over more than 4,294,967,295 elements** do not run on the GPU. They raise an error.
 - **Convolutions, pooling and recurrent layers.** So most image models cannot be imported yet.
 - **Training an imported model.** It can only be run.
