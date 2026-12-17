@@ -25,4 +25,4 @@ def test_no_wrong_answers(results):
 @pytest.mark.skipif(not onnx.__version__.startswith("1.23."), reason="other versions have other tests")
 def test_score(results):
     assert len(results) == 1884
-    assert sum(outcome == "pass" for outcome, _ in results.values()) >= 1000
+    assert sum(outcome == "pass" for outcome, _ in results.values()) >= 1065

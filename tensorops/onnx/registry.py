@@ -70,11 +70,21 @@ class Call:
         self.op, self.version = node.op_type, version(node.op_type, opset)
         self.outputs = len(node.output)
         self.device = device
+        self._kept = ((), None)
         self.attributes = {a.name: onnx().helper.get_attribute_value(a) for a in node.attribute}
 
     def get(self, name, default=None):
         value = self.attributes.get(name, default)
         return value.decode() if isinstance(value, bytes) else value
+
+    def once(self, make, *nodes):
+        """`make(*nodes)`, or what it gave the last time if the nodes are still the same. A node never changes
+        its value, and the constants of a model stay the same nodes, so work on those is done only once."""
+        before, result = self._kept
+        if len(before) != len(nodes) or any(a is not b for a, b in zip(before, nodes)):
+            result = make(*nodes)
+            self._kept = nodes, result
+        return result
 
     def data(self, values) -> Node:
         """A constant. A single number becomes part of the program."""

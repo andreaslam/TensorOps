@@ -9,7 +9,7 @@ from .. import lazy
 from ..device import usable
 from ..lazy import Node, ShapeError
 from ..tensor import Tensor
-from . import math_ops, reduce_ops, shape_ops  # noqa: F401  They register their operators.
+from . import math_ops, reduce_ops, shape_ops, window_ops  # noqa: F401  They register their operators.
 from .expand import expand, opset_of
 from .registry import NEWEST, OLDEST, STANDARD, Call, UnsupportedOpError, find, onnx, type_name
 
