@@ -30,6 +30,7 @@ macro_rules! int_binary {
             }
             BinaryOp::IDiv => $wrap($a.wrapping_div($b)),
             BinaryOp::Mod => $wrap($a.wrapping_rem($b)),
+            BinaryOp::Div => unreachable!("the graph only builds Div on f32"),
             BinaryOp::Lt => Scalar::Bool($a < $b),
             BinaryOp::Ne => Scalar::Bool($a != $b),
             BinaryOp::And => $wrap($a & $b),
@@ -47,6 +48,7 @@ pub fn binary(op: BinaryOp, a: Scalar, b: Scalar) -> Result<Scalar> {
         (Scalar::F32(a), Scalar::F32(b)) => match op {
             BinaryOp::Add => Scalar::F32(a + b),
             BinaryOp::Mul => Scalar::F32(a * b),
+            BinaryOp::Div => Scalar::F32(a / b),
             // `a != a` is only true for nan, so nan wins from either side.
             BinaryOp::Max => Scalar::F32(if a.is_nan() || a > b { a } else { b }),
             BinaryOp::Lt => Scalar::Bool(a < b),

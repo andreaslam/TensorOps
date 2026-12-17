@@ -34,8 +34,13 @@ pub trait Language {
         false
     }
 
-    /// `+` or `*`. Integers wrap on overflow.
+    /// `+`, `*`, or `/` for f32. Integers wrap on overflow.
     fn arithmetic(&self, sign: char, _dtype: DType, x: &str, y: &str) -> String {
+        format!("{x} {sign} {y}")
+    }
+
+    /// `/` or `%`.
+    fn divide_u32(&self, sign: char, x: &str, y: &str) -> String {
         format!("{x} {sign} {y}")
     }
 
@@ -230,6 +235,7 @@ impl<'a> Printer<'a> {
         match op {
             BinaryOp::Add => self.language.arithmetic('+', dtype, x, y),
             BinaryOp::Mul => self.language.arithmetic('*', dtype, x, y),
+            BinaryOp::Div => self.language.arithmetic('/', dtype, x, y),
             BinaryOp::Max => format!("max_{}({x}, {y})", dtype.name()),
             BinaryOp::Lt => format!("{x} < {y}"),
             BinaryOp::Ne => format!("{x} != {y}"),
@@ -239,9 +245,9 @@ impl<'a> Printer<'a> {
             BinaryOp::IDiv | BinaryOp::Mod => {
                 let stop = self.language.stop(DIVIDED_BY_ZERO);
                 self.line(&format!("if ({y} == 0) {stop}"));
-                let (name, sign) = if op == BinaryOp::IDiv { ("div", "/") } else { ("mod", "%") };
+                let (name, sign) = if op == BinaryOp::IDiv { ("div", '/') } else { ("mod", '%') };
                 match dtype {
-                    DType::U32 => format!("{x} {sign} {y}"),
+                    DType::U32 => self.language.divide_u32(sign, x, y),
                     _ => format!("{name}_{}({x}, {y})", dtype.name()),
                 }
             }

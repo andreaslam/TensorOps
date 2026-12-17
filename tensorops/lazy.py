@@ -30,7 +30,7 @@ NUMPY_TYPES = {
 TYPE_NAMES = {np.dtype(v): k for k, v in NUMPY_TYPES.items()}
 
 UNARY = {"Exp", "Log", "Sin", "Sqrt", "Recip", "Trunc", "Detach"}
-BINARY = {"Add", "Mul", "Max", "IDiv", "Mod", "Lt", "Ne", "And", "Or", "Xor"}
+BINARY = {"Add", "Mul", "Max", "Div", "IDiv", "Mod", "Lt", "Ne", "And", "Or", "Xor"}
 REDUCE = {"ReduceSum", "ReduceMax", "ReduceProd"}
 
 

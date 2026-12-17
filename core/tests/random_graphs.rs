@@ -138,7 +138,9 @@ fn on_the_cpu(make: fn(&mut Rng) -> Example, exact: bool) {
 mod metal {
     use super::*;
     use tensorops_core::device::metal::MetalDevice;
-    use tensorops_core::testing::{makes_tiny_numbers, rounding_can_jump, without_tiny_numbers};
+    use tensorops_core::testing::{
+        makes_tiny_numbers, random_graph_without_div, rounding_can_jump, without_tiny_numbers,
+    };
 
     fn on_the_gpu(make: fn(&mut Rng) -> Example, exact: bool, same: Same) {
         let gpu = || MetalDevice::new(exact).expect("these tests need a Metal GPU");
@@ -148,15 +150,28 @@ mod metal {
     #[test]
     #[ignore = "needs a Metal GPU"]
     fn metal_matches_interpreter() {
-        let make = |rng: &mut Rng| loop {
+        on_the_gpu(|rng| comparable(rng, random_graph), true, Same::Close);
+    }
+
+    /// More graphs that the GPU once got wrong, from before there was a `Div`.
+    #[test]
+    #[ignore = "needs a Metal GPU"]
+    fn metal_matches_on_old_bugs() {
+        let gpu = MetalDevice::new(true).expect("these tests need a Metal GPU");
+        let make = |rng: &mut Rng| comparable(rng, random_graph_without_div);
+        report([7025, 8522, 9808].into_iter().filter_map(|s| check(&gpu, s, make, Same::Close).err()).collect());
+    }
+
+    /// A random graph where the GPU should give almost the same answer.
+    fn comparable(rng: &mut Rng, make: fn(&mut Rng) -> Example) -> Example {
+        loop {
             // Metal cannot tell those numbers from 0.
-            let example = without_tiny_numbers(random_graph(rng));
+            let example = without_tiny_numbers(make(rng));
             let (g, targets, inputs) = &example;
             if !rounding_can_jump(g, targets) && !makes_tiny_numbers(g, targets, inputs) {
                 return example;
             }
-        };
-        on_the_gpu(make, true, Same::Close);
+        }
     }
 
     #[test]
@@ -187,7 +202,7 @@ where
 {
     let seeds = seeds();
     // Graphs that the GPU once got wrong, and then the first ones.
-    let old_bugs = [7025, 8522, 9808].into_iter().filter(|&seed| seed > seeds);
+    let old_bugs = [9325, 24343].into_iter().filter(|&seed| seed > seeds);
     let todo: Vec<u64> = old_bugs.chain(1..=seeds).collect();
     let next = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -227,5 +242,5 @@ fn random_graphs_use_every_primitive() {
             seen.insert(if kind.starts_with("Const") { "Const".to_string() } else { kind.to_string() });
         }
     }
-    assert_eq!(seen.len(), 33, "{seen:?}");
+    assert_eq!(seen.len(), 34, "{seen:?}");
 }

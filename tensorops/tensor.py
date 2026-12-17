@@ -630,7 +630,7 @@ class ElementMul(BinaryOP):
 
 class Div(BinaryOP):
     def combine(self, a, b):
-        return apply("Mul", a, apply("Recip", b))
+        return apply("Div", a, b)
 
 
 class Pow(BinaryOP):

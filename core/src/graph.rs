@@ -25,6 +25,9 @@ pub enum BinaryOp {
     Add,
     Mul,
     Max,
+    /// For f32. Rounds once, which multiplying by `Recip` does not.
+    Div,
+    /// For integers. Rounds towards 0.
     IDiv,
     Mod,
     Lt,
@@ -200,6 +203,7 @@ impl Graph {
         let (shape, dtype) = self.matching(&format!("{op:?}"), a, b)?;
         let allowed = match op {
             Add | Mul | Max | Lt => dtype != DType::Bool,
+            Div => dtype == DType::F32,
             IDiv | Mod => dtype.is_int(),
             And | Or | Xor => dtype != DType::F32,
             Ne => true,
@@ -469,6 +473,7 @@ mod tests {
             ("add mixed types", g.binary(Add, f, i)),
             ("add bool", g.binary(Add, b, b)),
             ("idiv f32", g.binary(IDiv, f, f)),
+            ("div i32", g.binary(Div, i, i)),
             ("and f32", g.binary(And, f, f)),
             ("exp i32", g.unary(UnaryOp::Exp, i)),
             ("where on f32 condition", g.where_(f, f, f)),

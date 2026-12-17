@@ -72,6 +72,23 @@ def test_binary(name, reference, dtype, device):
     same(run(lambda g, x, y: g.op(name, [x, y]), a, b, device=device), want)
 
 
+def test_division_rounds_once(device):
+    """a * (1 / b) would round twice, and make 41 / 41 a little less than 1."""
+    n = np.arange(1, 201, dtype=np.float32)
+    whole, by = (m.copy() for m in np.meshgrid(n, n, indexing="ij"))
+    random = np.random.default_rng(0).normal(size=(2, 100_000)).astype(np.float32)
+    for a, b in [(whole * by, by), (whole, by), tuple(random), tuple(random * np.float32(1e30))]:
+        got = run(lambda g, x, y: g.op("Div", [x, y]), a.copy(), b.copy(), device=device)
+        np.testing.assert_array_equal(got, a / b)
+
+
+def test_division_of_extremes(device):
+    a, b = pair("f32")
+    with np.errstate(all="ignore"):
+        want = a / b
+    same(run(lambda g, x, y: g.op("Div", [x, y]), a, b, device=device), want)
+
+
 @pytest.mark.parametrize("dtype", INTS)
 def test_integer_division(dtype, device):
     signs = [1] if dtype == "u32" else [1, -1]

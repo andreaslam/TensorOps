@@ -79,6 +79,10 @@ def test_binary(name, torch_fn, device):
     check_grad(lambda g, a, b: g.op(name, [a, b]), torch_fn, A, B, device=device)
 
 
+def test_division(device):
+    check_grad(lambda g, a, b: g.op("Div", [a, b]), torch.div, A, f32(1, -2, 4, 0.5, 3, -1).reshape(2, 3), device=device)
+
+
 def test_max_shares_ties(device):
     a, b = f32(1, 2, 3), f32(1, 5, 0)
     check_grad(lambda g, a, b: g.op("Max", [a, b]), torch.maximum, a, b, device=device, numeric=False)

@@ -59,7 +59,16 @@ const MAX_ELEMENTS: usize = 2000;
 /// A random valid program with its inputs. It should always run without an error: divisors are never
 /// zero, and `Gather` indices are always in range. Same seed, same graph.
 pub fn random_graph(rng: &mut Rng) -> (Graph, Vec<NodeId>, HashMap<u32, HostTensor>) {
-    let mut b = Builder { g: Graph::new(), rng };
+    build(rng, true)
+}
+
+/// What `random_graph` made from a seed before there was a `Div`. Some of those seeds once found a bug.
+pub fn random_graph_without_div(rng: &mut Rng) -> (Graph, Vec<NodeId>, HashMap<u32, HostTensor>) {
+    build(rng, false)
+}
+
+fn build(rng: &mut Rng, div: bool) -> (Graph, Vec<NodeId>, HashMap<u32, HostTensor>) {
+    let mut b = Builder { g: Graph::new(), rng, div };
     let mut pool = vec![];
     let mut inputs = HashMap::new();
     for slot in 0..b.rng.next(3) as u32 + 2 {
@@ -92,6 +101,7 @@ pub fn random_graph(rng: &mut Rng) -> (Graph, Vec<NodeId>, HashMap<u32, HostTens
 struct Builder<'a> {
     g: Graph,
     rng: &'a mut Rng,
+    div: bool,
 }
 
 impl Builder<'_> {
@@ -175,10 +185,15 @@ impl Builder<'_> {
                 self.g.unary(op, x)?
             }
             3..=8 => {
-                let op = self.pick(&[Add, Add, Mul, Mul, Max, IDiv, Mod, Lt, Ne, And, Or, Xor]);
+                let op = if self.div {
+                    self.pick(&[Add, Add, Mul, Mul, Max, Div, IDiv, Mod, Lt, Ne, And, Or, Xor])
+                } else {
+                    self.pick(&[Add, Add, Mul, Mul, Max, IDiv, Mod, Lt, Ne, And, Or, Xor])
+                };
                 // Keep the type if the op allows it, so that casts do not dominate.
                 let (allowed, other) = match op {
                     Add | Mul | Max | Lt => (dtype != DType::Bool, self.pick(&numbers)),
+                    Div => (dtype == DType::F32, DType::F32),
                     IDiv | Mod => (dtype.is_int(), self.pick(&ints)),
                     And | Or | Xor => (dtype != DType::F32, self.pick(&ints)),
                     Ne => (true, dtype),
@@ -300,18 +315,25 @@ const EXACT: f64 = (1 << 24) as f64;
 
 /// Whether a tiny rounding error could change an answer a lot: a result of `exp`, `log` or `sin`, which
 /// devices round differently, reaches a step that jumps, such as a cast to a whole number. Or one that
-/// makes the error larger: 1096.6332 and 1096.6333 have a clearly different `sin`.
+/// makes the error larger: 1096.6332 and 1096.6333 have a clearly different `sin`, and after a sum that is
+/// almost 0, dividing by it.
 pub fn rounding_can_jump(g: &Graph, targets: &[NodeId]) -> bool {
-    let mut rounded = HashSet::new();
+    let (mut rounded, mut summed) = (HashSet::new(), HashSet::new());
     for id in g.topo(targets) {
         let node = g.node(id);
+        let from_summed = node.src.iter().any(|s| summed.contains(s));
         let from_rounded = node.src.iter().any(|s| rounded.contains(s));
         let jumps = match node.op {
             Op::Cast => node.dtype != DType::F32,
             Op::Unary(UnaryOp::Trunc | UnaryOp::Sin | UnaryOp::Exp) => true,
             Op::Binary(BinaryOp::Lt | BinaryOp::Ne) => true,
+            Op::Unary(UnaryOp::Recip) | Op::Binary(BinaryOp::Div) => from_summed,
             _ => false,
         };
+        if from_summed || from_rounded && matches!(node.op, Op::Binary(BinaryOp::Add) | Op::Reduce(ReduceOp::Sum, _))
+        {
+            summed.insert(id);
+        }
         if from_rounded && jumps {
             return true;
         }

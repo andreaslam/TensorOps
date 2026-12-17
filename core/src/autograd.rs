@@ -84,6 +84,11 @@ fn inputs_gradients(g: &mut Graph, id: NodeId, out: NodeId) -> Result<Vec<(NodeI
             let (a, b) = (mul(g, out, src[1])?, mul(g, out, x)?);
             return Ok(vec![(x, a), (src[1], b)]);
         }
+        Op::Binary(BinaryOp::Div) => {
+            let a = g.binary(BinaryOp::Div, out, src[1])?;
+            let b = mul(g, a, id)?;
+            return Ok(vec![(x, a), (src[1], scale(g, b, -1.0)?)]);
+        }
         Op::Binary(BinaryOp::Max) => {
             let (a, b) = (share_of_max(g, x, src[1], out)?, share_of_max(g, src[1], x, out)?);
             return Ok(vec![(x, a), (src[1], b)]);

@@ -398,6 +398,7 @@ impl PyGraph {
             "Add" => binary(BinaryOp::Add),
             "Mul" => binary(BinaryOp::Mul),
             "Max" => binary(BinaryOp::Max),
+            "Div" => binary(BinaryOp::Div),
             "IDiv" => binary(BinaryOp::IDiv),
             "Mod" => binary(BinaryOp::Mod),
             "Lt" => binary(BinaryOp::Lt),

@@ -122,7 +122,7 @@ fn identity(g: &Graph, op: BinaryOp, a: NodeId, b: NodeId) -> Option<NodeId> {
     }
     let dtype = g.node(a).dtype;
     let (zero, one) = (Scalar::zero(dtype), Scalar::one(dtype));
-    if op == BinaryOp::IDiv {
+    if matches!(op, BinaryOp::Div | BinaryOp::IDiv) {
         return (constant(g, b) == Some(one)).then_some(a);
     }
     for (x, c) in [(a, b), (b, a)] {

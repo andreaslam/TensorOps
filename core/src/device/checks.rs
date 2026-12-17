@@ -32,6 +32,7 @@ macro_rules! device_checks {
         device_checks!(@one gather_inside_padding_is_not_checked, $make $(, $attr)?);
         device_checks!(@one sums_over_padding, $make $(, $attr)?);
         device_checks!(@one one_row_of_padding, $make $(, $attr)?);
+        device_checks!(@one dividing_a_large_constant, $make $(, $attr)?);
         device_checks!(@one forty_doublings, $make $(, $attr)?);
         device_checks!(@one reading_or_writing_the_wrong_size, $make $(, $attr)?);
         device_checks!(@one running_with_the_wrong_buffers, $make $(, $attr)?);
@@ -146,7 +147,7 @@ pub fn number_edges(d: &impl Device) {
         let mut g = Graph::new();
         let a = g.buffer(&[n * n], dtype).unwrap();
         let b = g.buffer(&[n * n], dtype).unwrap();
-        let all = [Add, Mul, Max, IDiv, Mod, Lt, Ne, And, Or, Xor];
+        let all = [Add, Mul, Max, Div, IDiv, Mod, Lt, Ne, And, Or, Xor];
         // The graph itself knows which ops suit this type.
         let ops: Vec<_> = all.into_iter().filter_map(|op| Some((op, g.binary(op, a, b).ok()?))).collect();
         let casts = DType::ALL.map(|to| (to, g.cast(a, to).unwrap()));
@@ -220,6 +221,19 @@ pub fn gather_inside_padding_is_not_checked(d: &impl Device) {
     let y = g.pad(y, &[(1, 1)]).unwrap();
     let got = run(d, &g, &[y], &[HostTensor::f32s(&[3], &[7., 8., 9.]), i64s(&[2, 1])]);
     assert_eq!(got.unwrap(), [HostTensor::f32s(&[4], &[0., 9., 8., 0.])]);
+}
+
+/// Apple's compiler gets `4294967295u / x` wrong if x is 3.
+pub fn dividing_a_large_constant(d: &impl Device) {
+    for large in [u32::MAX, u32::MAX - 1, u32::MAX - 2, 1 << 31, i32::MAX as u32] {
+        let mut g = Graph::new();
+        let by = g.buffer(&[299], DType::U32).unwrap();
+        let a = g.full(Scalar::U32(large), &[299]).unwrap();
+        let targets = [BinaryOp::IDiv, BinaryOp::Mod].map(|op| g.binary(op, a, by).unwrap());
+        let got = run(d, &g, &targets, &[list((1..300).map(Scalar::U32).collect())]).unwrap();
+        assert_eq!(got[0].data, (1..300).map(|b| Scalar::U32(large / b)).collect::<Vec<_>>());
+        assert_eq!(got[1].data, (1..300).map(|b| Scalar::U32(large % b)).collect::<Vec<_>>());
+    }
 }
 
 pub fn forty_doublings(d: &impl Device) {

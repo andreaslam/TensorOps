@@ -14,7 +14,7 @@ use crate::scalar_ops::step_op;
 pub const ERROR_SLOT: usize = 30;
 
 /// Small functions for the places where Metal's own rules differ from ours. They match those in `c.rs`.
-const HELPERS: [(&str, &str); 11] = [
+const HELPERS: [(&str, &str); 13] = [
     // nan wins from either side.
     ("max_f32", "float max_f32(float a, float b) { return a != a || a > b ? a : b; }"),
     ("max_i32", "int max_i32(int a, int b) { return a > b ? a : b; }"),
@@ -25,6 +25,9 @@ const HELPERS: [(&str, &str); 11] = [
     ("div_i64", "long div_i64(long a, long b) { return b == -1 ? long(0ul - ulong(a)) : a / b; }"),
     ("mod_i32", "int mod_i32(int a, int b) { return b == -1 ? 0 : a % b; }"),
     ("mod_i64", "long mod_i64(long a, long b) { return b == -1 ? 0 : a % b; }"),
+    // Otherwise Apple's compiler makes 4294967295u / x wrong where x is 3. Seen on macOS 27.2 with an M5 Pro.
+    ("div_u32", "uint div_u32(uint a, uint b) { volatile uint x = a; return x / b; }"),
+    ("mod_u32", "uint mod_u32(uint a, uint b) { volatile uint x = a; return x % b; }"),
     // Out of range gives the nearest integer, and nan gives 0.
     (
         "f32_to_i32",
@@ -160,11 +163,18 @@ impl Language for Metal {
         }
     }
 
-    /// Checks before it converts. Otherwise a large index could turn into a small one that exists.
+    fn divide_u32(&self, sign: char, x: &str, y: &str) -> String {
+        format!("{}_u32({x}, {y})", if sign == '/' { "div" } else { "mod" })
+    }
+
+    /// Checks before it converts. Otherwise a large index could turn into a small one that exists. The
+    /// `volatile` is there for the same reason as in `guards_checks`: after the check, Apple's compiler
+    /// sometimes reads another element.
     fn take_index(&self, var: u32, value: &str, size: usize) -> Vec<String> {
         vec![
             format!("if ({value} < 0 || {value} >= {size}) {}", self.stop(BAD_INDEX)),
-            format!("const {} v{var} = {value};", self.index_type),
+            format!("volatile {} checked{var} = {value};", self.index_type),
+            format!("const {} v{var} = checked{var};", self.index_type),
         ]
     }
 }
@@ -380,7 +390,7 @@ mod tests {
         let s = source(&g, y);
         let read = s.find("const long t0 = in").unwrap();
         let check = s.find("if (t0 < 0 || t0 >= 5) {").unwrap();
-        let narrow = s.find("const int v1 = t0;").unwrap();
+        let narrow = s.find("volatile int checked1 = t0;").unwrap();
         assert!(read < check && check < narrow, "{s}");
     }
 
