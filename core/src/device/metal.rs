@@ -420,7 +420,7 @@ mod tests {
         // Whole numbers, so that rounding plays no part. The product is of 1s, a few 2s and one -1.
         let mut values: Vec<f32> = (0..N).map(|i| if i % 9001 == 5 { 2.0 } else { 1.0 }).collect();
         values[77_777] = -1.0;
-        let whole = (0..N / 3 * 3).map(|i| Scalar::I32(i as i32 * 7919 | 1)).collect();
+        let whole = (0..N / 3 * 3).map(|i| Scalar::I32((i as i32 * 7919) | 1)).collect();
         let inputs = HashMap::from([
             (0, HostTensor::f32s(&[N], &values)),
             (1, HostTensor { dtype: DType::I32, shape: vec![3, N / 3], data: whole }),

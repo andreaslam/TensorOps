@@ -5,7 +5,7 @@ use crate::dtype::{DType, Scalar};
 use crate::error::{Error, Result};
 use crate::graph::{BinaryOp, Graph, Node, NodeId, Op, ReduceOp, UnaryOp};
 use crate::interp::HostTensor;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// `a @ b` for two matrices: stretch both to `[rows, cols, inner]`, multiply, then sum over `inner`.
 pub fn matmul(g: &mut Graph, a: NodeId, b: NodeId) -> Result<NodeId> {
@@ -297,6 +297,49 @@ impl Builder<'_> {
 
 /// Every result of `random_whole_number_graph` stays below this, so that `f32` holds it exactly.
 const EXACT: f64 = (1 << 24) as f64;
+
+/// Whether a tiny rounding error could change an answer completely: a result of `exp`, `log` or `sin`,
+/// which devices round differently, reaches a step that jumps, such as a cast to a whole number.
+pub fn rounding_can_jump(g: &Graph, targets: &[NodeId]) -> bool {
+    let mut rounded = HashSet::new();
+    for id in g.topo(targets) {
+        let node = g.node(id);
+        let from_rounded = node.src.iter().any(|s| rounded.contains(s));
+        let jumps = match node.op {
+            Op::Cast => node.dtype != DType::F32,
+            Op::Unary(UnaryOp::Trunc) => true,
+            Op::Binary(BinaryOp::Lt | BinaryOp::Ne) => true,
+            _ => false,
+        };
+        if from_rounded && jumps {
+            return true;
+        }
+        if from_rounded || matches!(node.op, Op::Unary(UnaryOp::Exp | UnaryOp::Log | UnaryOp::Sin)) {
+            rounded.insert(id);
+        }
+    }
+    false
+}
+
+/// Replaces numbers that are too small for `f32` to hold exactly, which some devices turn into 0.
+pub fn without_tiny_numbers(
+    (mut g, targets, mut inputs): (Graph, Vec<NodeId>, HashMap<u32, HostTensor>),
+) -> (Graph, Vec<NodeId>, HashMap<u32, HostTensor>) {
+    let tiny = |v: &Scalar| matches!(v, Scalar::F32(v) if v.is_subnormal());
+    let instead = Scalar::F32(0.25);
+    for v in inputs.values_mut().flat_map(|t| &mut t.data).filter(|v| tiny(v)) {
+        *v = instead;
+    }
+    let mut new = vec![];
+    for id in 0..g.len() as u32 {
+        let src = g.node(NodeId(id)).src.iter().map(|s| new[s.0 as usize]).collect();
+        new.push(match g.node(NodeId(id)).op {
+            Op::Const(v) if tiny(&v) => g.constant(instead),
+            _ => g.with_inputs(NodeId(id), src).expect("the shapes are the same"),
+        });
+    }
+    (g, targets.iter().map(|t| new[t.0 as usize]).collect(), inputs)
+}
 
 /// A random valid program on small whole numbers stored as `f32`. Adding them in another order, or
 /// with fewer roundings, cannot change the answer. Axes can have size 0, and can be long enough to
