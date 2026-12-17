@@ -36,6 +36,9 @@ class OnnxModel:
         for name, t in constants.items():
             self._values[name] = maker.data(maker.array(t))
         self._run_constant_part(maker)
+        # The last step that uses each value. Outputs are needed to the end.
+        self._last_use = {name: i for i, (_, _, node) in enumerate(self._calls) for name in node.input}
+        self._last_use |= dict.fromkeys(self.output_names, len(self._calls))
 
     def _run_constant_part(self, maker) -> None:
         """Runs everything that does not depend on an input, once and for all."""
@@ -54,8 +57,14 @@ class OnnxModel:
         values = dict(self._values)
         for name, given in self._by_name(inputs).items():
             values[name] = self._input(name, given)
-        for call in self._calls:
+        for i, call in enumerate(self._calls):
             _run(call, values)
+            made = [values[name] for name in call[2].output if values.get(name) is not None]
+            if max((node.depth for node in made), default=0) >= lazy.MAX_PENDING // 2:
+                # A long model has to run in pieces. Here, between two operators, it is known what the rest
+                # needs. `lazy` would cut in the middle of one, and compute some steps again in each piece.
+                needed = [node for name, node in values.items() if self._last_use.get(name, -1) > i]
+                lazy.realise([node for node in needed if node is not None])
         outputs = [values[name] for name in self.output_names]
         lazy.realise(outputs)
         outputs = [Tensor._of(node, self.device) for node in outputs]

@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from onnx_checks import check, make, ours, run_runtime, same
 
-from tensorops import windows
+from tensorops import lazy, windows
 from tensorops.lazy import ShapeError
 from tensorops.onnx import UnsupportedOpError, import_onnx
 
@@ -161,3 +161,32 @@ def test_computed_weights_are_not_kept(reordered):
         inputs = {"x": x, "w": normal(4, 3, 3, 3, seed=seed)}
         same(model(inputs).values, run_runtime(proto, inputs)[0])
     assert len(reordered) == 2
+
+
+def test_long_models_are_cut_between_operators(monkeypatch):
+    """Cut anywhere else, half a convolution would be stored, and shortcuts would be computed again."""
+    weights = {f"w{i}": normal(4, 4, 3, 3, seed=i) / 10 for i in range(12)}
+    nodes = []
+    for i in range(12):
+        nodes += [
+            ("Conv", f"x{i} w{i}", f"a{i}", {"pads": [1] * 4}),
+            ("Relu", f"a{i}", f"b{i}"),
+            ("Add", f"b{i} x{i}", f"x{i + 1}"),
+        ]
+    x = normal(1, 4, 8, 8)
+    model = import_onnx(make(nodes, {"x0": x}, ["x12"], weights))
+    kernels, real = [], lazy.run_graph
+
+    def counted(g, targets, arrays, device):
+        kernels.append(g.kernel_count(targets, device=device))
+        return real(g, targets, arrays, device)
+
+    want = model(x).values
+    monkeypatch.setattr(lazy, "run_graph", counted)
+    np.testing.assert_array_equal(model(x).values, want)
+    [whole] = kernels
+    kernels.clear()
+    monkeypatch.setattr(lazy, "MAX_PENDING", 80)
+    same(model(x).values, want)
+    assert len(kernels) > 2
+    assert sum(kernels) <= whole + 2 * len(kernels)
