@@ -14,7 +14,8 @@ does not call a library for the maths. It writes down what you asked for, joins 
 together, writes C or Metal code for them, compiles it, and runs it on every CPU core or on the GPU.
 
 A whole MNIST training step (the network, the loss, the gradients and the AdamW update) becomes one
-program of 57 loops. It takes about 3.4 ms on the GPU of a Mac and 4.3 ms on its CPU.
+program of 57 loops. It takes about 3.4 ms on the GPU of a Mac and 4.3 ms on its CPU. The same compiler
+runs a pretrained ResNet-50 in 26 ms per image.
 
 ## Quick start
 
@@ -82,9 +83,10 @@ flowchart TD
 ```
 
 There are only a few dozen primitives. A matmul is not one of them: it is `Reshape`, `Expand`, `Mul` and
-`ReduceSum`. Softmax, cross-entropy and AdamW are built the same way, so the compiler has one small set
-of things to get right, and a new device only has to run loops. The Metal backend knows nothing about
-matmuls or softmax. Adding it changed no operator and no gradient.
+`ReduceSum`. Convolution, pooling, softmax, dropout and AdamW are built the same way, so the compiler
+has one small set of things to get right, and a new device only has to run loops. The Metal backend knows
+nothing about matmuls or softmax. Adding it changed no operator and no gradient, and adding convolutions later changed
+nothing in the compiler.
 
 ### Fusion
 
@@ -146,6 +148,11 @@ kernel void k0(device float *out [[buffer(0)]], device const float *in1 [[buffer
 }
 ```
 
+Sometimes joining steps is the wrong choice. With padding inside a convolution's loop, the CPU has to ask
+for every pixel whether it is real, and cannot work in blocks any more. So a value can also be marked to be
+stored first. Convolutions do that with the padded image and with their weights, which they put in the order
+that the blocks need. That made the CPU about 8 times faster there.
+
 To see both for yourself, run `python examples/core_demo.py --device cpu`, or `--device metal`.
 
 ## ONNX
@@ -167,9 +174,9 @@ model = import_onnx("model.onnx")
 print(model(np.ones((2, 3))).values)  # [[0.25 0.25 0.25 0.25] [0.25 0.25 0.25 0.25]]
 ```
 
-ONNX comes with tests for each of its operators. The importer passes **1,010 of the 1,884**, with no wrong
-answers, on the CPU and on the GPU (`onnx` 1.23.2, December 2026). Of the other 874, 541 need types or
-control flow that TensorOps leaves out, 51 use an opset before 12, and 282 need an operator or a setting
+ONNX comes with tests for each of its operators. The importer passes **1,076 of the 1,884**, with no wrong
+answers, on the CPU and on the GPU (`onnx` 1.23.2, December 2026). Of the other 808, 541 need types or
+control flow that TensorOps leaves out, 51 use an opset before 12, and 216 need an operator or a setting
 that is still missing. A missing operator or type raises an error before anything runs, and one error lists
 them all. A setting that is missing raises one when you call the model.
 
@@ -183,7 +190,29 @@ python benchmarks/onnx_score.py                            # the score, and what
 python examples/tensorops/mnist.py --onnx mnist.onnx       # trains, saves, loads and tests again
 ```
 
+### Pretrained models
+
+[`examples/tensorops/zoo.py`](examples/tensorops/zoo.py) runs models from the ONNX model zoo. Times are for
+one image, after the first, on an Apple M5 Pro. "Difference" is the largest one from ONNX Runtime's output,
+relative to the largest value.
+
+| | TensorOps, CPU | TensorOps, GPU | ONNX Runtime, CPU | Difference |
+|---|---|---|---|---|
+| `mnist-12` (26 KB) | 0.5 ms | 1.1 ms | 0.04 ms | 7e-07 |
+| `mobilenetv2-12` (14 MB) | 10.5 ms | 12.0 ms | 1.8 ms | 1e-06 |
+| `resnet50-v1-12` (103 MB) | 25.6 ms | 26.0 ms | 9.5 ms | 1e-06 |
+
+On the 10,000 test images of MNIST, `mnist-12` gives the same answers here as in ONNX Runtime. The first
+image takes longer, because the programs have to be compiled: 4 to 5 s for ResNet-50 on the CPU, once.
+
+```bash
+python examples/tensorops/zoo.py resnet50-v1-12                  # random input; downloads the model once
+python examples/tensorops/zoo.py resnet50-v1-12 --image cat.jpg  # the five likeliest classes; needs pillow
+```
+
 ## Results
+
+### A fully connected network
 
 The network from [`examples/tensorops/mnist.py`](examples/tensorops/mnist.py): 784-256-256-256-10, batches
 of 1024, AdamW. Measured on an Apple M5 Pro in December 2026, against PyTorch 2.15 on the same computer.
@@ -197,7 +226,8 @@ of 1024, AdamW. Measured on an Apple M5 Pro in December 2026, against PyTorch 2.
 | TensorOps 1.0, OpenCL | about 510 ms | did not train |
 | TensorOps 1.0, MLX | about 650 ms | did not train |
 
-- Step times are medians, from setting the batch to reading the loss.
+- Step times are medians, from setting the batch to reading the loss. On the GPU, they vary between 3.4 and
+  3.8 ms from run to run.
 - Accuracy is the mean of three seeds. Both libraries had the same starting weights and the same batches.
 - The first step also builds the program. The first time ever, that takes about 0.6 s on the CPU and 0.14 s
   on the GPU. Once the compiled program is on disk, it takes about 30 ms and 17 ms.
@@ -213,13 +243,36 @@ python benchmarks/mnist_accuracy.py                # the accuracies; takes a few
 
 All of them take `--device cpu` or `--device metal`.
 
+### A convolutional network
+
+PyTorch's own MNIST example: two convolutions, max-pooling, dropout and two linear layers, in batches of 64
+for 14 epochs with Adadelta. Both libraries had the same starting weights and the same batches.
+
+| | One training step | Test accuracy after 14 epochs |
+|---|---|---|
+| **TensorOps, GPU** | **18 ms** | **99.10%** (99.15, 99.11, 99.04) |
+| **TensorOps, CPU** | **40 ms** | **99.23%** (one seed) |
+| PyTorch, GPU | 3.2 ms | 99.17% (99.18, 99.16, 99.18) |
+| PyTorch, CPU | 19 ms | not measured |
+
+The accuracy is as good, but the step is 2 to 6 times slower than PyTorch's. The largest part is the
+gradients of the convolutions, which still run as the compiler finds them. That comes next.
+
+```bash
+python examples/tensorops/mnist_cnn.py             # about 4 minutes on the GPU
+python examples/pytorch/mnist_cnn.py
+python benchmarks/conv.py                          # single convolutions, against PyTorch
+```
+
 ## What is in it
 
 - **Tensors:** arithmetic, batched matmul, sums, maxima and minima, reshaping, the usual activations,
   softmax and argmax, with gradients for everything that has one.
+- **Images:** convolution in any number of dimensions, with stride, padding, dilation and groups;
+  max-pooling and average pooling; dropout.
 - **Models:** `Model`, `SequentialModel`, `SimpleSequentialModel`, `FullyConnectedNetwork`.
 - **Losses:** L1, MSE, BCE, cross-entropy.
-- **Optimisers:** SGD, Adam and AdamW, with weight decay and gradient clipping. A step
+- **Optimisers:** SGD, Adam, AdamW and Adadelta, with weight decay and gradient clipping. A step
   whose gradients are not finite raises an error and changes nothing.
 - **ONNX:** `export_onnx` saves the operators above. `import_onnx` runs models from opset 12 to 28, with
   inputs of any size that the file leaves open, in `f32`, `i32`, `i64`, `u32` and `bool`.
@@ -231,12 +284,14 @@ All of them take `--device cpu` or `--device metal`.
   `spawn`, or use the CPU in them.
 - **Numbers below 1.2e-38** can become 0 on the GPU.
 - **Loops over more than 4,294,967,295 elements** do not run on the GPU. They raise an error.
-- **Convolutions, pooling and recurrent layers.** So most image models cannot be imported yet.
+- **Fast gradients of convolutions.** They are correct, but slow.
+- **Recurrent layers, transposed convolutions, resizing,** and batch normalisation while training.
 - **Training an imported model.** It can only be run.
 - **16-bit and 64-bit decimals, and 8-bit and 16-bit integers.** The error names the type.
-- **Indexing and dropout** in the Tensor API.
+- **Indexing** in the Tensor API.
 - **Matmuls on padded or gathered inputs** are correct but slow, because they miss the block layout above.
-- **Very long chains** of steps compile slowly, so they are cut into pieces of about 1000.
+- **Very long chains** of steps compile slowly, so they are cut into pieces of about 1000. An imported
+  model is cut between operators. The Tensor API can cut inside one, which makes very deep networks slower.
 - **Python 3.14,** until the Rust bindings are upgraded.
 
 ## Development
