@@ -1,9 +1,15 @@
 """Models: layers wired once, then fed with new batches."""
 
+import ast
+import os
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
+from gpu import needs_metal
 
 from tensorops.lazy import ShapeError
 from tensorops.loss import CrossEntropyLoss, MSELoss
@@ -290,3 +296,58 @@ def test_training_goes_on_after_loading_model_and_optimiser(tmp_path):
         Adam.load(tmp_path / "optim.pkl", again.get_weights()[:3])
     optim2 = Adam.load(tmp_path / "optim.pkl", again.get_weights())
     assert train(again, optim2, 4) == train(model, optim, 4)
+
+
+@needs_metal
+def test_a_saved_model_loads_on_the_default_device(tmp_path):
+    model = SequentialModel(MSELoss(), seed=7, batch_size=4, device="metal")
+    model.add_layer(3, 2, relu)
+    optim = Adam(model.get_weights(), lr=0.1)
+    model.calculate_loss(model(Tensor(X, device="metal")), Tensor(Y, device="metal"))
+    model.backward(device_optim=optim)
+    model.save(tmp_path / "model.pkl")
+    optim.save(tmp_path / "optim.pkl")
+    code = f"""
+import numpy as np
+from tensorops.model import Model
+from tensorops.optim import Optim
+from tensorops.tensor import Tensor
+model = Model.load({str(tmp_path / "model.pkl")!r})
+optim = Optim.load({str(tmp_path / "optim.pkl")!r}, model.get_weights())
+model.calculate_loss(model(Tensor({X.tolist()})), Tensor({Y.tolist()}))
+model.backward(device_optim=optim)
+assert {{t.node.device for t in (*model.weights, *optim.m.values(), model.loss)}} == {{"cpu"}}
+print(model.weights[0].tolist())
+"""
+    env = os.environ | {"TENSOROPS_DEVICE": "cpu"}
+    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    model.calculate_loss(model(Tensor(X, device="metal")), Tensor(Y, device="metal"))
+    model.backward(device_optim=optim)
+    np.testing.assert_allclose(ast.literal_eval(done.stdout), model.weights[0].values, rtol=1e-5)
+
+
+@needs_metal
+def test_a_loaded_optimiser_follows_its_new_weights(tmp_path):
+    def train(optim, w):
+        w.grads = Tensor([1.0, 2.0], device=w.device)
+        optim.step()
+
+    w = Tensor([1.0, 2.0], weight=True, device="cpu")
+    optim = Adam([w], lr=0.1)
+    train(optim, w)
+    optim.save(tmp_path / "optim.pkl")
+    for device in ("cpu", "metal"):
+        moved = Tensor(w.values, weight=True, device=device)
+        again = Adam.load(tmp_path / "optim.pkl", [moved])
+        assert again.m[moved].node.device == device
+        train(again, moved)
+        assert again.m[moved].node.device == device
+
+
+@needs_metal
+def test_a_batch_on_another_device_is_an_error():
+    model = SequentialModel(MSELoss(), seed=7, batch_size=4, device="metal")
+    model.add_layer(3, 2, relu)
+    with pytest.raises(ValueError, match="METAL.*CPU"):
+        model(Tensor(X, device="cpu"))

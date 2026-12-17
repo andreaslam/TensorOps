@@ -39,9 +39,9 @@ def test_first_ten_losses_match_pytorch(monkeypatch):
     images, labels = rng.random((2048, 784), np.float32), rng.integers(0, 10, 2048)
     kernels, real = [], lazy.run_graph
 
-    def counted(g, targets, arrays):
-        kernels.append(g.kernel_count(targets))
-        return real(g, targets, arrays)
+    def counted(g, targets, arrays, device):
+        kernels.append(g.kernel_count(targets, device=device))
+        return real(g, targets, arrays, device)
 
     monkeypatch.setattr(lazy, "run_graph", counted)
     compiled, same_shuffle = [], np.random.default_rng(1)

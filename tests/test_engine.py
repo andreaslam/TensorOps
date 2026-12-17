@@ -3,12 +3,12 @@
 
 import pytest
 import torch
+from gpu import DEVICES
 
-from tensorops.device import TensorOpsDevice
 from tensorops.tensor import Tensor, TensorContext
 
 
-@pytest.fixture(params=[TensorOpsDevice.CPU])  # METAL joins in stage 3.
+@pytest.fixture(params=DEVICES)
 def device(request):
     return request.param
 

@@ -11,6 +11,8 @@ anything built from the old one still gives the old answer.
 import weakref
 
 import numpy as np
+
+from .device import TensorOpsDevice, default
 from .tensorops_core import Array, Graph
 
 # A longer chain of waiting steps is computed as it grows, because compiling time grows with its square.
@@ -35,13 +37,17 @@ class ShapeError(ValueError, AssertionError):
 
 
 class Node:
-    """One step. `op` is a primitive of the core, or Data, Const or Grad."""
+    """One step. `op` is a primitive of the core, or Data, Const or Grad.
 
-    __slots__ = ("op", "src", "arg", "shape", "dtype", "array", "depth", "copies", "__weakref__")
+    `device` is where it runs, by its name in the core. None means anywhere, for a constant or something
+    made only of constants.
+    """
 
-    def __init__(self, op, src, arg, shape, dtype, array=None):
+    __slots__ = ("op", "src", "arg", "shape", "dtype", "device", "array", "depth", "copies", "__weakref__")
+
+    def __init__(self, op, src, arg, shape, dtype, device, array=None):
         self.op, self.src, self.arg, self.shape, self.dtype = op, src, arg, shape, dtype
-        self.array = array
+        self.device, self.array = device, array
         self.copies = []  # Weak references to detached nodes, which take this one's value.
         # How many steps must run one after another before this one.
         self.depth = 1 + max((s.depth for s in src), default=0) if src else 0
@@ -80,7 +86,10 @@ class Gradients:
 
     def nodes(self):
         """The gradients, in the order of `wrt`."""
-        nodes = [Node("Grad", (self.loss, w), self, w.shape, w.dtype) for w in self.wrt]
+        nodes = [
+            Node("Grad", (self.loss, w), self, w.shape, w.dtype, self.loss.device or w.device)
+            for w in self.wrt
+        ]
         self._nodes = [weakref.ref(n) for n in nodes]
         return nodes
 
@@ -108,30 +117,41 @@ def _in_order(roots, inputs):
 # Making nodes
 
 
-def data(values):
-    """A copy of a NumPy array, on the device."""
+def data(values, device=None):
+    """A copy of a NumPy array, on this device or the default one."""
     values = np.asarray(values)
     if values.dtype not in TYPE_NAMES:
         raise TypeError(f"Data: arrays of {values.dtype} are not supported")
     if values.ndim:  # ascontiguousarray would turn a single number into a list of one.
         values = np.ascontiguousarray(values)
     dtype = TYPE_NAMES[values.dtype]
-    array = Array(list(values.shape), dtype)
+    array = Array(list(values.shape), dtype, device or default().value)
     array.write(values)
-    return Node("Data", (), None, values.shape, dtype, array)
+    return Node("Data", (), None, values.shape, dtype, array.device, array)
 
 
 def stored(node):
     """The value of a node that has run, without how it was computed."""
+    return moved(node, node.device or default().value)
+
+
+def moved(node, device):
+    """The value of a node on this device, without how it was computed. Copies it only if it is not there
+    yet."""
     if node.op == "Const":
-        return data(read(node))
-    return Node("Data", (), None, node.shape, node.dtype, node.array)
+        return data(read(node), device)
+    realise([node])
+    return Node("Data", (), None, node.shape, node.dtype, device, _array_on(node, device))
+
+
+def _array_on(node, device):
+    return node.array if node.array.device == device else node.array.to(device)
 
 
 def const(value, shape=(), dtype="f32"):
     """One number, repeated to fill the shape. It becomes part of the program, so a number that changes
     all the time should be `data` instead."""
-    return Node("Const", (), value, tuple(shape), dtype)
+    return Node("Const", (), value, tuple(shape), dtype, None)
 
 
 def detached(node):
@@ -152,7 +172,20 @@ def apply(op, *src, arg=None):
             realise([s])
     if isinstance(arg, list):
         arg = tuple(arg)
-    return Node(op, src, arg, *_result(op, src, arg))
+    return Node(op, src, arg, *_result(op, src, arg), _only_device(op, src))
+
+
+def _only_device(op, src):
+    """Where an op runs. Nothing moves between devices unless the user asks for it."""
+    devices = {s.device for s in src if s.device is not None}
+    if len(devices) > 1:
+        raise mixed(op, map(TensorOpsDevice, devices))
+    return next(iter(devices), None)
+
+
+def mixed(op, devices):
+    names = ", ".join(sorted(d.name for d in devices))
+    return ValueError(f"{op} cannot mix devices: {names}")
 
 
 def _result(op, src, arg):
@@ -242,14 +275,16 @@ def _plan(targets):
                 through |= found.through
 
 
-def build(targets, plan=None):
+def build(targets, device=None, plan=None):
     """The core graph for these nodes. Returns it, each target's number, and an array for each input."""
+    device = device or _places(targets)[0]
     order, ready, _ = plan or _plan(targets)
     g, ids, arrays = Graph(), {}, {}
     for node in order:
         if node in ready:
             ids[node] = i = g.buffer(node.shape, node.dtype)
-            arrays[i] = node.array
+            # Something made only of constants can have its value on another device.
+            arrays[i] = _array_on(node, device) if node.device is None else node.array
         elif node.op == "Const":
             i = g.const(node.arg, node.dtype)
             if node.shape:
@@ -268,12 +303,24 @@ def build(targets, plan=None):
     return g, [ids[t] for t in targets], arrays
 
 
-def run_graph(g, targets, arrays):
-    return g.run_arrays(targets, arrays)
+def run_graph(g, targets, arrays, device):
+    return g.run_arrays(targets, arrays, device=device)
+
+
+def _places(nodes):
+    """The devices these nodes run on. What can run anywhere runs on the first."""
+    return list(dict.fromkeys(n.device for n in nodes if n.device)) or [default().value]
 
 
 def realise(targets):
-    """Computes these nodes in one program and stores their values."""
+    """Computes these nodes, in one program for each device, and stores their values."""
+    targets = [t for t in targets if t.array is None and t.op != "Const"]
+    places = _places(targets)
+    for device in places:
+        _realise_on(device, [t for t in targets if (t.device or places[0]) == device])
+
+
+def _realise_on(device, targets):
     wanted = [t for t in targets if t.array is None and t.op != "Const"]
     for t in list(wanted):
         if t.op == "Grad":
@@ -285,7 +332,7 @@ def realise(targets):
         wanted += [n for n in (found.loss, *found.keep) if n.array is None]
     wanted += [n for n in plan[0] if n.op == "Detach" and n.arg == "store" and n.array is None]
     wanted = list(dict.fromkeys(wanted))
-    for node, array in zip(wanted, run_graph(*build(wanted, plan))):
+    for node, array in zip(wanted, run_graph(*build(wanted, device, plan), device)):
         node.store(array)
 
 

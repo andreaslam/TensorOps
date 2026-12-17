@@ -86,7 +86,7 @@ impl MetalDevice {
     pub fn new(exact: bool) -> Result<MetalDevice> {
         MetalDevice::check_process()?;
         autoreleasepool(|_| {
-            let missing = || Error::Runtime("no Metal GPU was found".into());
+            let missing = || Error::Runtime("no GPU was found; use CPU".into());
             let device = MTLCreateSystemDefaultDevice().ok_or_else(missing)?;
             let queue = device.newCommandQueue().ok_or_else(missing)?;
             let buffers = Mutex::default();

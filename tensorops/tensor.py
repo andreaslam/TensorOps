@@ -56,7 +56,7 @@ class Tensor:
         # enable_fusion, is_op and grad_tensor meant something to the old backends. They change nothing.
         self.device = usable(device)
         values = _as_f32(values)
-        self.node: Node = lazy.data(values if values.ndim else values.reshape(1))
+        self.node: Node = lazy.data(values if values.ndim else values.reshape(1), self.device.value)
         self.weight = weight
         self.requires_grad = requires_grad or weight
         self.grads: Tensor | None = None
@@ -107,15 +107,17 @@ class Tensor:
         flat_is_fine = new.ndim <= 1 and new.size == size(self.shape)
         if new.shape != self.shape and not flat_is_fine:
             raise ShapeError(f"values: the tensor has shape {self.shape}, but the data has {new.shape}")
-        self.node = lazy.data(new.reshape(self.shape))
+        self.node = lazy.data(new.reshape(self.shape), self.device.value)
 
     def set(self, other: Tensor) -> None:
-        """Takes the value of another tensor, without copying it."""
+        """Takes the value of another tensor on the same device, without copying it."""
         self._must_be_input("given values")
+        if other.device is not self.device:
+            here, there = self.device.name, other.device.name
+            raise ValueError(f"set: the tensor is on {here}, but the other is on {there}; use to() first")
         if other.shape != self.shape:
             raise ShapeError(f"set: the tensor has shape {self.shape}, but the other has {other.shape}")
-        lazy.realise([other.node])
-        self.node = lazy.stored(other.node)
+        self.node = lazy.moved(other.node, self.device.value)
 
     def _must_be_input(self, what: str) -> None:
         if self.is_op:
@@ -132,7 +134,7 @@ class Tensor:
     @shape.setter
     def shape(self, new) -> None:
         self._must_be_input("given a shape")
-        self.node = lazy.data(self.values.reshape(_fill_in(self.shape, new)))
+        self.node = lazy.data(self.values.reshape(_fill_in(self.shape, new)), self.device.value)
 
     @property
     def capacity(self) -> int:
@@ -187,7 +189,8 @@ class Tensor:
         flags = f"requires_grad={self.requires_grad}, weight={self.weight}"
         return f"{type(self).__name__}(shape={self.shape}, {known}, {flags})"
 
-    # Saving
+    # Saving. A file can be loaded where the device it was saved on does not exist, so everything goes to
+    # the default device.
 
     def __getstate__(self) -> dict:
         state = {k: v for k, v in self.__dict__.items() if k not in ("node", "grads")}
@@ -200,7 +203,8 @@ class Tensor:
     def __setstate__(self, state: dict) -> None:
         number, values = state.pop("number", None), state.pop("values", None)
         self.__dict__.update(state)
-        self.node = lazy.data(values) if number is None else const(number)
+        self.device = usable(None)
+        self.node = lazy.data(values, self.device.value) if number is None else const(number)
         self.grads = None
 
     def save(self, path) -> None:
@@ -241,7 +245,11 @@ class Tensor:
         return StopGrad(self)
 
     def to(self, device) -> Tensor:
-        self.device = usable(device)
+        """Moves this tensor itself. What was computed from it before stays where it is."""
+        self._must_be_input("moved")
+        device = usable(device)
+        self.node = lazy.moved(self.node, device.value)
+        self.device = device
         return self
 
     # Arithmetic
@@ -492,8 +500,7 @@ class OP(Tensor):
         self.parents = list(parents)
         devices = {p.device for p in parents}
         if len(devices) > 1:
-            names = ", ".join(sorted(d.name for d in devices))
-            raise ValueError(f"{type(self).__name__} cannot mix devices: {names}")
+            raise lazy.mixed(type(self).__name__, devices)
         [self.device] = devices
         self.weight = False
         self._grads = self._grads_from = None
@@ -554,6 +561,7 @@ class OP(Tensor):
 
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
+        self.device = usable(None)
 
 
 class UnaryOP(OP):
@@ -933,6 +941,10 @@ class TensorContext:
 
     def __getstate__(self) -> dict:
         return self.__dict__ | {"_outer": []}
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        self.device = usable(None)
 
     def add_op(self, op: OP) -> None:
         self.ops.append(op)

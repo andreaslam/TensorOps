@@ -5,9 +5,11 @@ import pickle
 import numpy as np
 import pytest
 import torch
+from gpu import needs_metal
 from tensorops.tensorops_core import compile_count
 
 from tensorops import lazy
+from tensorops.device import TensorOpsDevice, default
 from tensorops.optim import SGD, Adam, AdamW, AdamWDevice
 from tensorops.tensor import Tensor, TensorContext
 
@@ -231,6 +233,60 @@ def test_pickled_together_they_share_weights():
     params2, optim = pickle.loads(pickle.dumps((params, SGD(params, lr=0.1))))
     train(optim, params2, BATCHES[:1])
     assert params2[0].tolist() != START[0].tolist()
+
+
+def other_device():
+    return next(d for d in TensorOpsDevice if d is not default())
+
+
+@needs_metal
+@pytest.mark.parametrize("make", [
+    lambda p: SGD(p, lr=0.1, momentum=0.9),
+    lambda p: Adam(p, lr=0.1, amsgrads=True, grad_clip_norm=1.0),
+    lambda p: AdamW(p, lr=0.1, weight_decay=0.1),
+])
+def test_training_on_the_device_that_is_not_the_default(make):
+    trained = []
+    for device in (other_device(), default()):
+        params = [Tensor(x, weight=True, device=device) for x in START]
+        optim = make(params)
+        for batch in BATCHES[:3]:
+            for p in params:
+                p.grads = None
+            x = Tensor(batch, requires_grad=False, device=device)
+            ((x @ params[0] + params[1]).tanh() ** 2).sum().backward()
+            optim.step()
+        everything = params + [state[p] for state in optim.state() for p in params]
+        assert {t.node.array.device for t in everything} == {device.value}
+        trained.append(params)
+    for a, b in zip(*trained):
+        np.testing.assert_allclose(a.values, b.values, rtol=1e-5, atol=1e-6)
+
+
+@needs_metal
+def test_weights_on_both_devices_train_together():
+    params = [Tensor([1.0, 2.0], weight=True, device=d) for d in ("cpu", "metal")]
+    optim = Adam(params, lr=0.1)
+    for _ in range(2):
+        for p in params:
+            p.grads = Tensor([1.0, 1.0], device=p.device)
+        optim.step()
+    assert [p.node.device for p in params] == ["cpu", "metal"]
+    np.testing.assert_allclose(params[0].values, params[1].values, rtol=1e-6)
+
+
+@needs_metal
+def test_a_weight_moved_after_a_step_is_an_error():
+    w = Tensor([1.0, 2.0], weight=True, device="metal")
+    optim = SGD([w], lr=0.5, momentum=0.9)
+    w.grads = Tensor([1.0, 1.0], device="metal")
+    optim.step()
+    before = w.tolist()
+    w.to("cpu")
+    w.grads = Tensor([1.0, 1.0], device="cpu")
+    with pytest.raises(ValueError, match="CPU.*METAL"):
+        optim.step()
+    assert w.tolist() == before and optim.t == 1
 
 
 def test_old_name():

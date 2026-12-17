@@ -1,12 +1,18 @@
 """Every Tensor operator, compared with PyTorch: values, gradients and errors."""
 
+import os
 import pickle
+import re
+import subprocess
+import sys
 
 import numpy as np
 import pytest
 import torch
+from gpu import needs_metal
+from tensorops.tensorops_core import devices
 
-from tensorops import lazy
+from tensorops import device, lazy
 from tensorops.device import TensorOpsDevice
 from tensorops.lazy import ShapeError
 from tensorops.tensor import Max, Min, StopGrad, Tensor, TensorContext, eye, ones, repeat, zeros
@@ -323,14 +329,84 @@ def test_pickle(tmp_path):
 
 
 def test_devices():
-    assert Tensor([1.0]).device is TensorOpsDevice.CPU
+    assert Tensor([1.0]).device is device.default()
     assert TensorOpsDevice("mps") is TensorOpsDevice.APPLE is TensorOpsDevice.METAL
     assert Tensor([1.0], device="cpu").to("cpu").device is TensorOpsDevice.CPU
-    with pytest.raises(NotImplementedError, match="stage 3"):
-        Tensor([1.0], device=TensorOpsDevice.METAL)
+    with pytest.raises(ValueError, match="cuda.*cpu.*metal"):
+        Tensor([1.0], device="cuda")
     for ask in (lambda: TensorOpsDevice.OPENCL, lambda: TensorOpsDevice("OpenCL")):
         with pytest.raises(ValueError, match="removed"):
             ask()
+
+
+@needs_metal
+@pytest.mark.parametrize("name", ["mps", "metal", TensorOpsDevice.APPLE, TensorOpsDevice.METAL])
+def test_metal_gives_the_same_numbers(name):
+    def work(device):
+        x = Tensor([[1.0, -2.0], [0.5, 4.0]], device=device)
+        y = ((x @ x).tanh() * 3 + x.softmax()).sum()
+        y.backward()
+        assert x.grads.node.device == y.node.device == TensorOpsDevice(device).value
+        return [y.item(), *x.grads.flat]
+
+    np.testing.assert_allclose(work(name), work("cpu"), rtol=1e-5)
+
+
+def test_metal_without_a_gpu(monkeypatch):
+    def no_gpu(*_):
+        raise RuntimeError("no GPU was found; use CPU")
+
+    monkeypatch.setattr(device, "devices", lambda: ["cpu"])
+    monkeypatch.setattr(device, "Array", no_gpu)
+    monkeypatch.delenv("TENSOROPS_DEVICE", raising=False)
+    assert Tensor([1.0]).device is TensorOpsDevice.CPU
+    with pytest.raises(RuntimeError, match="^METAL is not available: no GPU was found; use CPU$"):
+        Tensor([1.0], device="metal")
+
+
+def test_the_environment_sets_the_default():
+    code = "from tensorops.tensor import Tensor; print((Tensor([1.0]) + 1).device.name)"
+
+    def run(name):
+        env = os.environ | {"TENSOROPS_DEVICE": name}
+        return subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+
+    for name in devices():
+        assert run(name).stdout == name.upper() + "\n"
+    assert run("").stdout == devices()[-1].upper() + "\n"
+    wrong = run("gpu")
+    assert wrong.returncode and re.search("gpu.*cpu.*metal", wrong.stderr)
+
+
+@needs_metal
+def test_to_copies_the_numbers():
+    x = Tensor([1.0, 2.0], device="cpu", weight=True)
+    before = x * 2
+    assert x.to("metal") is x
+    after = x * 2
+    assert (before.device, after.device) == (TensorOpsDevice.CPU, TensorOpsDevice.METAL)
+    assert (before.node.device, after.node.device) == ("cpu", "metal")
+    x.values = [5.0, 6.0]
+    assert (x * 2).node.device == "metal"
+    x.shape = (2, 1)
+    assert x.node.device == "metal" and x.tolist() == [[5], [6]]
+    assert before.tolist() == after.tolist() == [2, 4]
+
+
+def test_to_refuses_a_computed_tensor():
+    with pytest.raises(TypeError, match="Add.*moved"):
+        (Tensor([1.0]) + 1).to("cpu")
+
+
+@needs_metal
+def test_devices_do_not_mix():
+    here, there = Tensor([1.0], device="cpu"), Tensor([1.0], device="metal")
+    with pytest.raises(ValueError, match="Add.*CPU.*METAL"):
+        here + there
+    with pytest.raises(ValueError, match="CPU.*METAL"):
+        here.set(there)
+    assert here.tolist() == [1]
+    assert (here + there.numpy()).tolist() == [2]
 
 
 def test_a_detached_total_forgets_the_batches():

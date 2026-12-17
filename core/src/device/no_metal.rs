@@ -9,7 +9,7 @@ pub enum MetalDevice {}
 
 impl MetalDevice {
     pub fn new(_exact: bool) -> Result<MetalDevice> {
-        Err(Error::Runtime("no Metal GPU was found".into()))
+        Err(Error::Runtime("no GPU was found; use CPU".into()))
     }
 
     pub fn check_process() -> Result<()> {

@@ -5,6 +5,7 @@ import time
 
 import numpy as np
 import pytest
+from gpu import DEVICES, needs_metal
 from tensorops.tensorops_core import Graph, compile_count
 
 from tensorops import lazy
@@ -198,6 +199,40 @@ def test_memory_does_not_grow():
     grown = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - peak
     assert grown < 100 * 2**20
     assert read(w)[0, 0] == 520
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_constants_work_on_any_device(device):
+    e = apply("Exp", const(1.0, (2,)))
+    assert e.device is None
+    x = data(f32(1, 2), device)
+    for _ in range(2):  # The second time, its value is known, and may be on another device.
+        y = apply("Mul", e, x)
+        assert y.device == device
+        np.testing.assert_allclose(read(y), np.exp(1) * f32(1, 2), rtol=1e-6)
+        assert y.array.device == device
+        read(e)
+
+
+@needs_metal
+def test_one_program_for_each_device(runs):
+    nodes = [apply("Exp", data(f32(1), d)) for d in ("cpu", "metal", "cpu")]
+    realise([*nodes, apply("Exp", const(2.0))])
+    assert [n.array.device for n in nodes] == ["cpu", "metal", "cpu"]
+    assert len(runs) == 2
+
+
+@needs_metal
+def test_an_op_on_two_devices_is_an_error():
+    with pytest.raises(ValueError, match="Mul.*CPU.*METAL"):
+        apply("Mul", data(f32(1), "metal"), data(f32(1), "cpu"))
+
+
+@needs_metal
+def test_a_detached_constant_in_a_program_on_another_device():
+    kept = lazy.detached(apply("Exp", const(1.0, (2,))))
+    for device in ("cpu", "metal"):
+        np.testing.assert_allclose(read(apply("Mul", kept, data(f32(1, 2), device))), np.exp(1) * f32(1, 2), rtol=1e-6)
 
 
 def test_reading_a_constant_keeps_it_a_constant(runs):

@@ -17,9 +17,9 @@ from .lazy import Node, ShapeError, apply, const
 from .tensor import Tensor, _broadcast, _save, _scale, _shift
 
 
-def _number(value: float) -> Node:
+def _number(value: float, device: str) -> Node:
     """A number that can change between steps. As a constant, each new value would be a new program."""
-    return lazy.data(np.float32(value))
+    return lazy.data(np.float32(value), device)
 
 
 def _add(a: Node, b: Node) -> Node:
@@ -90,13 +90,14 @@ class Optim:
 
         numbers, new = {}, []
         for p, g in zip(active, self._clipped(grads)):
-            count = self.steps[p] + 1
-            if count not in numbers:
-                numbers[count] = {k: _number(v) for k, v in self.numbers(count).items()}
+            count, device = self.steps[p] + 1, p.device.value
+            if (count, device) not in numbers:
+                numbers[count, device] = {k: _number(v, device) for k, v in self.numbers(count).items()}
             # Zeros as data, not constants: that way, the first step is the same program as the rest.
-            old = [(Tensor(np.zeros(p.shape)) if s[p] is None else s[p]).node for s in self.state()]
+            zeros = np.zeros(p.shape, np.float32)
+            old = [lazy.data(zeros, device) if s[p] is None else s[p].node for s in self.state()]
             g = _scale(g, -1.0) if self.maximise else g
-            weight, state = self.update(p.node, g, old, numbers[count])
+            weight, state = self.update(p.node, g, old, numbers[count, device])
             new.append([weight, *state])
         lazy.realise(checks + [node for nodes in new for node in nodes])
 
@@ -155,6 +156,10 @@ class Optim:
             values = [remembered[p] for p in old]
             remembered.clear()
             remembered.update(zip(parameters, values))
+        for remembered in self.state():
+            for p, value in remembered.items():
+                if value is not None:
+                    value.to(p.device)
 
 
 def _smaller(x: Node, limit: float) -> Node:
