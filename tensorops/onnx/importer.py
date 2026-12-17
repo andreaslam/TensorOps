@@ -116,6 +116,8 @@ def _run(call, values) -> None:
         if settings.op in str(e):
             raise
         raise settings.unsupported(str(e)) from None
+    except (TypeError, ValueError) as e:  # ShapeError is a ValueError.
+        raise type(e)(f"{settings.op}: {e}") from e
     for name, result in zip(node.output, out if isinstance(out, list) else [out]):
         if name:
             values[name] = result
