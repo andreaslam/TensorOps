@@ -1,18 +1,19 @@
 """Arrays that stay on the device between runs."""
 
 import gc
+import os
 import threading
 import time
 
 import numpy as np
 import pytest
-from helpers import NUMPY_TYPES, full, layer
+from helpers import ARRAY_DEVICES, NUMPY_TYPES, full, in_new_process, layer, needs_metal
 from tensorops.tensorops_core import Array, Graph
 
 
-def array(values, dtype="f32"):
+def array(values, dtype="f32", device="cpu"):
     values = np.asarray(values, NUMPY_TYPES[dtype])
-    a = Array(list(values.shape), dtype)
+    a = Array(list(values.shape), dtype, device)
     a.write(values)
     return a
 
@@ -192,3 +193,128 @@ def test_a_write_during_a_run_is_not_lost():
     weights.write(np.float32([7]))
     thread.join()
     np.testing.assert_array_equal(numpy(weights), [7])
+
+
+@needs_metal
+@pytest.mark.parametrize("dtype", NUMPY_TYPES)
+@pytest.mark.parametrize("shape", [(), (3,), (2, 0, 3), (4, 5)])
+def test_arrays_move_between_devices(shape, dtype):
+    values = np.arange(np.prod(shape, dtype=int)).reshape(shape).astype(NUMPY_TYPES[dtype])
+    there = array(values, dtype).to("metal")
+    back = there.to("cpu")
+    assert (there.device, back.device) == ("metal", "cpu")
+    for a in (there, back):
+        assert (a.shape, a.dtype) == (list(shape), dtype)
+        np.testing.assert_array_equal(numpy(a), values)
+
+
+@pytest.mark.parametrize("device", ARRAY_DEVICES)
+def test_moving_always_copies(device):
+    a = array([1, 2], device=device)
+    b = a.to(device)
+    a.write(np.float32([3, 4]))
+    np.testing.assert_array_equal(numpy(b), [1, 2])
+
+
+@needs_metal
+def test_mixed_devices_are_an_error():
+    g, node, assign = add_one()
+    for mine, other in (("cpu", "metal"), ("metal", "cpu")):
+        a = array([1, 2, 3], device=mine)
+        with pytest.raises(ValueError, match=f"{mine}.*{other}"):
+            g.run_arrays([assign], {node: a}, device=other)
+        np.testing.assert_array_equal(numpy(a), [1, 2, 3])
+
+
+def test_an_unknown_device_lists_the_real_ones():
+    g, node, assign = add_one()
+    for attempt in (
+        lambda: Array([1], "f32", "cuda"),
+        lambda: array([1]).to("cuda"),
+        lambda: g.run_arrays([assign], {node: array([1, 2, 3])}, device="cuda"),
+        lambda: g.source([assign], device="cuda"),
+        lambda: g.run([assign], {node: bytes(12)}, device="cuda"),
+    ):
+        with pytest.raises(ValueError, match="cuda.*cpu.*metal"):
+            attempt()
+
+
+@needs_metal
+def test_assigns_on_metal():
+    g, node, assign = add_one()
+    a = array([0, 10, 20], device="metal")
+    for _ in range(100):
+        (result,) = g.run_arrays([assign], {node: a}, device="metal")
+    assert result.device == "metal"
+    np.testing.assert_array_equal(numpy(a), [100, 110, 120])
+    np.testing.assert_array_equal(numpy(result), [100, 110, 120])
+
+
+@needs_metal
+def test_memory_stays_flat_on_metal():
+    """Each run returns a new 4 MB array, so a leak would need 12 GB."""
+    code = """
+    import resource
+    from tensorops.tensorops_core import Array
+    g = Graph()
+    x = g.buffer([1 << 20], "f32")
+    y = g.op("Add", [x, x])
+    a = Array([1 << 20], "f32", "metal")
+    def used(runs):
+        for _ in range(runs):
+            g.run_arrays([y], {x: a}, device="metal")
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    before = used(100)
+    print((used(3000) - before) / 1e6)
+    """
+    assert float(in_new_process(code)) < 100
+
+
+@needs_metal
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+def test_a_forked_child_cannot_use_metal():
+    """macOS does not let a child use the GPU connection of its parent, and would kill it."""
+    code = """
+    import os, signal, traceback
+    from tensorops.tensorops_core import Array
+    x = np.ones((4, 3), np.float32)
+    double = lambda g, x: g.op("Add", [x, x])
+    g = Graph()
+    node = g.buffer([3], "f32")
+    y = g.op("Add", [node, node])
+    held = Array([3], "f32", "metal")
+    g.run_arrays([y], {node: held}, device="metal")
+    run(double, x, device="metal")
+
+    def child():
+        global held
+        for attempt in (
+            lambda: run(double, x, device="metal"),
+            lambda: g.run_arrays([y], {node: held}, device="metal"),
+            lambda: held.read(),
+            lambda: held.write(bytes(12)),
+            lambda: Array([1], "f32", "metal"),
+        ):
+            try:
+                attempt()
+            except RuntimeError as e:
+                assert "forked" in str(e) and "spawn" in str(e), e
+            else:
+                raise AssertionError("no error")
+        del held
+        assert devices() == ["cpu"]
+        assert (run(double, x, device="cpu") == 2).all()
+
+    pid = os.fork()
+    if pid == 0:
+        signal.alarm(10)  # Ends the child if it hangs.
+        try:
+            child()
+        except BaseException:
+            traceback.print_exc()
+            os._exit(1)
+        os._exit(0)
+    assert os.waitpid(pid, 0)[1] == 0
+    assert (run(double, x, device="metal") == 2).all()
+    """
+    in_new_process(code)

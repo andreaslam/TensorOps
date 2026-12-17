@@ -19,7 +19,7 @@ use objc2_metal::{
 use std::collections::HashMap;
 use std::ffi::c_int;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 // Without this, a program that has no windows may be told that there is no GPU.
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -84,6 +84,7 @@ fn message(e: &NSError) -> String {
 impl MetalDevice {
     /// `exact` means never adding floats in another order, or rounding a product and a sum only once.
     pub fn new(exact: bool) -> Result<MetalDevice> {
+        MetalDevice::check_process()?;
         autoreleasepool(|_| {
             let missing = || Error::Runtime("no Metal GPU was found".into());
             let device = MTLCreateSystemDefaultDevice().ok_or_else(missing)?;
@@ -91,6 +92,19 @@ impl MetalDevice {
             let buffers = Mutex::default();
             Ok(MetalDevice { device, queue, buffers, next_buffer: AtomicU64::new(0), exact })
         })
+    }
+
+    /// The connection to the GPU belongs to the process that made it. macOS ends a forked child that uses
+    /// the one of its parent, so give an error instead.
+    pub fn check_process() -> Result<()> {
+        static OWNER: OnceLock<u32> = OnceLock::new();
+        let me = std::process::id();
+        if *OWNER.get_or_init(|| me) == me {
+            return Ok(());
+        }
+        Err(Error::Runtime(
+            "Metal cannot be used in a forked process; start it with \"spawn\", or use the CPU".into(),
+        ))
     }
 
     fn buffers(&self) -> MutexGuard<'_, HashMap<u64, Memory>> {
@@ -104,6 +118,7 @@ impl MetalDevice {
     }
 
     fn memory(&self, bytes: usize) -> Result<Memory> {
+        MetalDevice::check_process()?;
         let options = MTLResourceOptions::StorageModeShared;
         // Asking for no memory at all is not allowed, so an empty buffer still gets one byte.
         let buffer = autoreleasepool(|_| self.device.newBufferWithLength_options(bytes.max(1), options));
@@ -179,10 +194,16 @@ impl Device for MetalDevice {
     }
 
     fn free(&self, b: BufferId) {
-        autoreleasepool(|_| drop(self.buffers().remove(&b.0)));
+        let memory = self.buffers().remove(&b.0);
+        match MetalDevice::check_process() {
+            Ok(()) => autoreleasepool(|_| drop(memory)),
+            // It belongs to the parent.
+            Err(_) => std::mem::forget(memory),
+        }
     }
 
     fn write(&self, dst: BufferId, src: &[u8]) -> Result<()> {
+        MetalDevice::check_process()?;
         let buffers = self.buffers();
         let memory = find(&buffers, dst, Some(src.len()))?;
         // Safety: the sizes are equal, no kernel runs while we hold the lock, and `src` cannot overlap
@@ -192,6 +213,7 @@ impl Device for MetalDevice {
     }
 
     fn read(&self, src: BufferId, dst: &mut [u8]) -> Result<()> {
+        MetalDevice::check_process()?;
         let buffers = self.buffers();
         let memory = find(&buffers, src, Some(dst.len()))?;
         // Safety: as in `write`.
@@ -213,6 +235,7 @@ impl Device for MetalDevice {
     }
 
     fn compile(&self, nests: &[LoopNest]) -> Result<MetalProgram> {
+        MetalDevice::check_process()?;
         autoreleasepool(|_| {
             let library = self.build(&self.source(nests))?;
             let kernels = nests.iter().map(|nest| self.kernel(&library, nest)).collect::<Result<_>>()?;
@@ -222,6 +245,7 @@ impl Device for MetalDevice {
     }
 
     fn run(&self, exe: &MetalProgram, ids: &[BufferId]) -> Result<()> {
+        MetalDevice::check_process()?;
         if ids.len() < exe.slots {
             return Err(Error::Invalid(format!(
                 "the program needs {} buffers, got {}",

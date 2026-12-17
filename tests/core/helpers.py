@@ -1,15 +1,36 @@
 """Runs small graphs on every device, with NumPy arrays in and out."""
 
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
 import numpy as np
-from tensorops.tensorops_core import Graph
+import pytest
+from tensorops.tensorops_core import Graph, devices
 
 # How each tested device is asked for in Graph.run.
 DEVICE_ARGS = {
     "interp": {"device": "interp"},
     "cpu": {"device": "cpu"},
     "cpu-nofuse": {"device": "cpu", "fuse": False},
+    "metal": {"device": "metal"},
+    "metal-nofuse": {"device": "metal", "fuse": False},
 }
-DEVICES = list(DEVICE_ARGS)
+
+if "metal" not in devices() and os.environ.get("TENSOROPS_REQUIRE_METAL") == "1":
+    raise RuntimeError("TENSOROPS_REQUIRE_METAL is set, but there is no Metal GPU")
+needs_metal = pytest.mark.skipif("metal" not in devices(), reason="needs a Metal GPU")
+
+
+def skip_without_gpu(names):
+    return [pytest.param(n, marks=needs_metal) if n.startswith("metal") else n for n in names]
+
+
+DEVICES = skip_without_gpu(DEVICE_ARGS)
+# Those that hold arrays.
+ARRAY_DEVICES = skip_without_gpu(["cpu", "metal"])
 
 NUMPY_TYPES = {
     "f32": np.float32,
@@ -62,3 +83,21 @@ def layer(g, x, w, b):
     t = g.op("Add", [product, b])
     positive = g.op("Lt", [full(g, 0.0, "f32", shape), t])
     return g.op("Where", [positive, t, g.op("Mul", [t, full(g, 0.01, "f32", shape)])])
+
+
+def in_new_process(code, errors=False, **env):
+    """Runs Python code on its own, because some settings are read once per process.
+
+    Returns what it prints, or what it prints to stderr.
+    """
+    folder = str(Path(__file__).parent)
+    start = f"import sys; sys.path.insert(0, {folder!r})\nimport numpy as np\nfrom helpers import *\n"
+    done = subprocess.run(
+        [sys.executable, "-c", start + textwrap.dedent(code)],
+        env={**os.environ, **env},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stderr if errors else done.stdout

@@ -2,7 +2,6 @@
 
 import os
 import re
-import subprocess
 import sys
 import textwrap
 from concurrent.futures import ThreadPoolExecutor
@@ -10,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from helpers import DEVICES, layer, run
+from helpers import ARRAY_DEVICES, DEVICES, in_new_process, layer, needs_metal, run
 
 sys.path.insert(0, str(Path(__file__).parents[2] / "benchmarks"))
 import mnist_step  # noqa: E402
@@ -74,24 +73,6 @@ def test_nan_wins_a_maximum_from_anywhere(device):
     assert np.isnan(run(lambda g, x: g.op("ReduceMax", [x], [1]), x, device=device)).all()
 
 
-def in_new_process(code, errors=False, **env):
-    """Runs Python code on its own, because some settings are read once per process.
-
-    Returns what it prints, or what it prints to stderr.
-    """
-    folder = str(Path(__file__).parent)
-    start = f"import sys; sys.path.insert(0, {folder!r})\nimport numpy as np\nfrom helpers import *\n"
-    done = subprocess.run(
-        [sys.executable, "-c", start + textwrap.dedent(code)],
-        env={**os.environ, **env},
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    assert done.returncode == 0, done.stderr
-    return done.stderr if errors else done.stdout
-
-
 # Large enough to be shared between threads.
 BIG_LAYER = """
 rng = np.random.default_rng(0)
@@ -118,12 +99,13 @@ def test_a_bad_index_on_another_thread_is_reported():
     np.testing.assert_array_equal(run(build, x, index, device="cpu"), np.sqrt(x[index]))
 
 
-def test_several_python_threads_at_once():
+@pytest.mark.parametrize("device", ARRAY_DEVICES)
+def test_several_python_threads_at_once(device):
     rng = np.random.default_rng(0)
     x, w, b = (rng.uniform(-1, 1, s).astype(np.float32) for s in ((256, 100), (100, 128), (128,)))
-    want = run(layer, x, w, b, device="cpu")
+    want = run(layer, x, w, b, device=device)
     with ThreadPoolExecutor(4) as pool:
-        jobs = [pool.submit(run, layer, x, w, b, device="cpu") for _ in range(200)]
+        jobs = [pool.submit(run, layer, x, w, b, device=device) for _ in range(200)]
         for job in jobs:
             np.testing.assert_array_equal(job.result(timeout=60), want)
 
@@ -189,3 +171,11 @@ def test_debug_output_shows_speed_and_blocks():
     assert "block" not in plain
     detailed = in_new_process(code, TENSOROPS_DEBUG="2", TENSOROPS_THREADS="3", errors=True)
     assert "k0: block 4x16, lanes 1, threads 3" in detailed
+
+
+@needs_metal
+def test_metal_debug_output():
+    code = 'run(matmul, np.ones((300, 200), np.float32), np.ones((200, 100), np.float32), device="metal")'
+    text = in_new_process(code, TENSOROPS_DEBUG="2", errors=True)
+    assert "k0: threads 100x300x1, team 1" in text
+    assert re.search(r"k0: .* ms, [\d.]+ GFLOP/s", text)

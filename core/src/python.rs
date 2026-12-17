@@ -4,6 +4,8 @@
 
 use crate::autograd;
 use crate::device::cpu::{CpuConfig, CpuDevice};
+use crate::device::metal::MetalDevice;
+use crate::device::Device;
 use crate::dtype::{DType, Scalar};
 use crate::engine::{Array, Engine};
 use crate::error::{guard, Error, Result};
@@ -39,51 +41,165 @@ struct PyGraph {
 
 type Outputs<'py> = (Vec<Bound<'py, PyBytes>>, HashMap<u32, Bound<'py, PyBytes>>);
 
-/// Everything that runs on the CPU in this process goes through one engine.
-static ENGINE: OnceLock<Engine<CpuDevice>> = OnceLock::new();
-
-fn engine() -> &'static Engine<CpuDevice> {
-    ENGINE.get_or_init(|| Engine::new(CpuDevice::new(CpuConfig::from_env())))
+/// A device that Python can ask for by name. Everything that runs on it in this process goes through one
+/// engine.
+trait Backend: Device<Executable: Send> + Sized + Send + Sync + 'static {
+    const NAME: &'static str;
+    fn engine() -> Result<&'static Engine<Self>>;
+    fn wrap(array: Array<Self>) -> AnyArray;
+    fn unwrap(array: AnyArray) -> Option<Array<Self>>;
 }
 
-fn cpu() -> &'static CpuDevice {
-    engine().device()
+static CPU: OnceLock<Engine<CpuDevice>> = OnceLock::new();
+static METAL: OnceLock<Result<Engine<MetalDevice>>> = OnceLock::new();
+
+impl Backend for CpuDevice {
+    const NAME: &'static str = "cpu";
+
+    fn engine() -> Result<&'static Engine<CpuDevice>> {
+        Ok(CPU.get_or_init(|| Engine::new(CpuDevice::new(CpuConfig::from_env()))))
+    }
+
+    fn wrap(array: Array<CpuDevice>) -> AnyArray {
+        AnyArray::Cpu(array)
+    }
+
+    fn unwrap(array: AnyArray) -> Option<Array<CpuDevice>> {
+        match array {
+            AnyArray::Cpu(array) => Some(array),
+            AnyArray::Metal(_) => None,
+        }
+    }
 }
 
-/// A tensor that stays on the CPU device between runs.
+impl Backend for MetalDevice {
+    const NAME: &'static str = "metal";
+
+    fn engine() -> Result<&'static Engine<MetalDevice>> {
+        // First, because a child could wait forever for a lock that was taken when it was forked.
+        MetalDevice::check_process()?;
+        METAL.get_or_init(|| MetalDevice::new(false).map(Engine::new)).as_ref().map_err(Error::clone)
+    }
+
+    fn wrap(array: Array<MetalDevice>) -> AnyArray {
+        AnyArray::Metal(array)
+    }
+
+    fn unwrap(array: AnyArray) -> Option<Array<MetalDevice>> {
+        match array {
+            AnyArray::Metal(array) => Some(array),
+            AnyArray::Cpu(_) => None,
+        }
+    }
+}
+
+/// Runs the code with `$D` standing for the type of the device with this name.
+macro_rules! on_device {
+    ($name:expr, $D:ident => $code:expr) => {
+        match $name {
+            "cpu" => {
+                type $D = CpuDevice;
+                $code
+            }
+            "metal" => {
+                type $D = MetalDevice;
+                $code
+            }
+            name => Err(Error::Invalid(format!("unknown device {name:?}; use cpu or metal"))),
+        }
+    };
+}
+
+/// Runs the code on the array, whichever device it is on.
+macro_rules! with_array {
+    ($array:expr, $a:ident => $code:expr) => {
+        match $array {
+            AnyArray::Cpu($a) => $code,
+            AnyArray::Metal($a) => $code,
+        }
+    };
+}
+
+/// The devices that work here.
+#[pyfunction]
+fn devices() -> Vec<&'static str> {
+    let mut names = vec![CpuDevice::NAME];
+    names.extend(MetalDevice::engine().is_ok().then_some(MetalDevice::NAME));
+    names
+}
+
+#[derive(Clone)]
+enum AnyArray {
+    Cpu(Array<CpuDevice>),
+    Metal(Array<MetalDevice>),
+}
+
+impl AnyArray {
+    fn new(shape: &[usize], dtype: DType, device: &str) -> Result<AnyArray> {
+        on_device!(device, D => Ok(D::wrap(Array::new(D::engine()?.device(), shape, dtype)?)))
+    }
+
+    fn device(&self) -> &'static str {
+        match self {
+            AnyArray::Cpu(_) => CpuDevice::NAME,
+            AnyArray::Metal(_) => MetalDevice::NAME,
+        }
+    }
+}
+
+/// A tensor that stays on its device between runs.
 #[pyclass(name = "Array", frozen)]
 #[derive(Clone)]
-struct PyArray {
-    array: Array<CpuDevice>,
-}
+struct PyArray(AnyArray);
 
 #[pymethods]
 impl PyArray {
     /// Filled with zeros.
     #[new]
-    fn new(shape: Vec<usize>, dtype: &str) -> PyResult<PyArray> {
-        let array = guard(|| Array::new(engine().device(), &shape, DType::parse(dtype)?))?;
-        Ok(PyArray { array })
+    #[pyo3(signature = (shape, dtype, device = "cpu"))]
+    fn new(shape: Vec<usize>, dtype: &str, device: &str) -> PyResult<PyArray> {
+        Ok(PyArray(guard(|| AnyArray::new(&shape, DType::parse(dtype)?, device))?))
     }
 
     /// Copies in a NumPy array of the same type and shape, or raw bytes.
     fn write(&self, data: &Bound<'_, PyAny>) -> PyResult<()> {
-        let view = View::new(data, &self.array.shape, self.array.dtype)?;
-        Ok(guard(|| self.array.write(view.bytes()))?)
+        with_array!(&self.0, a => {
+            let view = View::new(data, &a.shape, a.dtype)?;
+            Ok(guard(|| a.write(view.bytes()))?)
+        })
     }
 
     fn read<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        PyBytes::new_with(py, self.array.bytes(), |out| Ok(guard(|| self.array.read(out))?))
+        with_array!(&self.0, a => PyBytes::new_with(py, a.bytes(), |out| Ok(guard(|| a.read(out))?)))
+    }
+
+    /// A copy on a device, which may be the one it is on already.
+    fn to(&self, device: &str) -> PyResult<PyArray> {
+        let copy = guard(|| {
+            with_array!(&self.0, a => {
+                let copy = AnyArray::new(&a.shape, a.dtype, device)?;
+                let mut bytes = vec![0; a.bytes()];
+                a.read(&mut bytes)?;
+                with_array!(&copy, b => b.write(&bytes))?;
+                Ok(copy)
+            })
+        })?;
+        Ok(PyArray(copy))
     }
 
     #[getter]
     fn shape(&self) -> Vec<usize> {
-        self.array.shape.clone()
+        with_array!(&self.0, a => a.shape.clone())
     }
 
     #[getter]
     fn dtype(&self) -> &'static str {
-        self.array.dtype.name()
+        with_array!(&self.0, a => a.dtype.name())
+    }
+
+    #[getter]
+    fn device(&self) -> &'static str {
+        self.0.device()
     }
 }
 
@@ -181,9 +297,28 @@ impl PyGraph {
         nodes.iter().map(|&n| self.id(n)).collect()
     }
 
-    fn compile(&mut self, targets: &[i64], fuse: bool) -> Result<Program<CpuDevice>> {
+    fn compile<D: Backend>(&mut self, targets: &[i64], fuse: bool) -> Result<Program<D>> {
         let targets = self.ids(targets)?;
-        Program::compile(cpu(), &mut self.graph, &targets, &Self::options(fuse))
+        Program::compile(&**D::engine()?.device(), &mut self.graph, &targets, &Self::options(fuse))
+    }
+
+    fn run_on<D: Backend>(
+        &mut self,
+        targets: &[NodeId],
+        inputs: HashMap<i64, PyArray>,
+        fuse: bool,
+    ) -> Result<Vec<PyArray>> {
+        let bind = |(node, array): (i64, PyArray)| {
+            let (slot, other) = (self.slot(node)?.0, array.0.device());
+            let wrong = || {
+                let here = D::NAME;
+                Error::Invalid(format!("node {node} has an array on {other}, but the program runs on {here}"))
+            };
+            Ok((slot, D::unwrap(array.0).ok_or_else(wrong)?))
+        };
+        let inputs = inputs.into_iter().map(bind).collect::<Result<_>>()?;
+        let results = D::engine()?.run(&mut self.graph, targets, &inputs, &Self::options(fuse))?;
+        Ok(results.into_iter().map(|array| PyArray(D::wrap(array))).collect())
     }
 
     fn slot(&self, node: i64) -> Result<(u32, &Node)> {
@@ -334,21 +469,21 @@ impl PyGraph {
         Ok(grads.iter().map(|id| id.0).collect())
     }
 
-    /// How many kernels the CPU needs to compute the targets.
-    #[pyo3(signature = (targets, fuse = true))]
-    fn kernel_count(&mut self, targets: Vec<i64>, fuse: bool) -> PyResult<usize> {
-        Ok(guard(|| Ok(self.compile(&targets, fuse)?.kernel_count()))?)
+    /// How many kernels a device needs to compute the targets.
+    #[pyo3(signature = (targets, fuse = true, device = "cpu"))]
+    fn kernel_count(&mut self, targets: Vec<i64>, fuse: bool, device: &str) -> PyResult<usize> {
+        Ok(guard(|| on_device!(device, D => Ok(self.compile::<D>(&targets, fuse)?.kernel_count())))?)
     }
 
-    /// The C code that computes the targets.
-    #[pyo3(signature = (targets, fuse = true))]
-    fn source(&mut self, targets: Vec<i64>, fuse: bool) -> PyResult<String> {
-        Ok(guard(|| Ok(self.compile(&targets, fuse)?.source()))?)
+    /// The C or Metal code that computes the targets.
+    #[pyo3(signature = (targets, fuse = true, device = "cpu"))]
+    fn source(&mut self, targets: Vec<i64>, fuse: bool, device: &str) -> PyResult<String> {
+        Ok(guard(|| on_device!(device, D => Ok(self.compile::<D>(&targets, fuse)?.source())))?)
     }
 
     /// Computes the targets. Returns their bytes, and the new value of every assigned buffer.
-    /// `device` is "cpu" for compiled code or "interp" for the slow reference version, which never
-    /// fuses.
+    /// `device` is "cpu" or "metal" for compiled code, or "interp" for the slow reference version, which
+    /// never fuses.
     #[pyo3(signature = (targets, inputs, device = "interp", fuse = true))]
     fn run<'py>(
         &mut self,
@@ -363,8 +498,7 @@ impl PyGraph {
             // Other Python threads can run in the meantime.
             let result: RunResult = py.allow_threads(|| match device {
                 "interp" => interp::eval(&self.graph, &self.ids(&targets)?, &inputs),
-                "cpu" => self.compile(&targets, fuse)?.run(cpu(), &inputs),
-                _ => Err(Error::Invalid(format!("unknown device {device:?}; use cpu or interp"))),
+                _ => on_device!(device, D => self.compile::<D>(&targets, fuse)?.run(D::engine()?.device(), &inputs)),
             })?;
             let bytes = |t: &HostTensor| PyBytes::new(py, &t.to_bytes());
             let assigns =
@@ -374,35 +508,35 @@ impl PyGraph {
         Ok(outputs)
     }
 
-    /// Computes the targets on the CPU, from an array for each buffer. Assigned arrays change in place,
+    /// Computes the targets from an array for each buffer, all on the device that runs the program. Assigned arrays change in place,
     /// and an assign returns the array it changed. Any other target returns a new array.
-    #[pyo3(signature = (targets, inputs, fuse = true))]
+    #[pyo3(signature = (targets, inputs, fuse = true, device = "cpu"))]
     fn run_arrays(
         &mut self,
         py: Python<'_>,
         targets: Vec<i64>,
         inputs: HashMap<i64, PyArray>,
         fuse: bool,
+        device: &str,
     ) -> PyResult<Vec<PyArray>> {
         let results = guard(|| {
             let targets = self.ids(&targets)?;
-            let bind = |(node, array): (i64, PyArray)| Ok((self.slot(node)?.0, array.array));
-            let inputs = inputs.into_iter().map(bind).collect::<Result<_>>()?;
             // Other Python threads can run in the meantime.
-            py.allow_threads(|| engine().run(&mut self.graph, &targets, &inputs, &Self::options(fuse)))
+            py.allow_threads(|| on_device!(device, D => self.run_on::<D>(&targets, inputs, fuse)))
         })?;
-        Ok(results.into_iter().map(|array| PyArray { array }).collect())
+        Ok(results)
     }
 }
 
 /// How many programs `run_arrays` has compiled, rather than found again. For tests.
 #[pyfunction]
 fn compile_count() -> usize {
-    engine().compiled()
+    let metal = METAL.get().and_then(|engine| engine.as_ref().ok());
+    CPU.get().map_or(0, Engine::compiled) + metal.map_or(0, Engine::compiled)
 }
 
 thread_local! {
-    /// Keeps the engine still while this thread forks.
+    /// Keeps the engines still while this thread forks.
     static FORKING: RefCell<Option<Box<dyn Any>>> = const { RefCell::new(None) };
 }
 
@@ -411,11 +545,12 @@ thread_local! {
 /// the locks itself...
 #[pyfunction]
 fn before_fork() {
-    let Some(engine) = ENGINE.get() else { return };
-    // In the order that a run takes them. A run never waits for Python, so this cannot deadlock.
-    let paused = engine.pause();
-    let paused = (paused, engine.device().pause());
-    FORKING.set(Some(Box::new(paused)));
+    // In the order that a run takes them. A run never waits for Python, and never uses both devices, so
+    // this cannot deadlock.
+    let cpu = CPU.get().map(|engine| (engine.pause(), engine.device().pause()));
+    let metal = METAL.get().and_then(|engine| engine.as_ref().ok());
+    let metal = metal.map(|engine| (engine.pause(), engine.device().pause()));
+    FORKING.set(Some(Box::new((cpu, metal))));
 }
 
 /// ...and releases them afterwards, in the parent and in the child.
@@ -432,6 +567,7 @@ fn tensorops_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.py().import("os")?.call_method("register_at_fork", (), Some(&hooks.into_py_dict(m.py())?))?;
     }
     m.add_function(wrap_pyfunction!(compile_count, m)?)?;
+    m.add_function(wrap_pyfunction!(devices, m)?)?;
     m.add_class::<PyArray>()?;
     m.add_class::<PyGraph>()
 }

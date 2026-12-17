@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
-from helpers import full
+from helpers import full, needs_metal
 from tensorops.tensorops_core import Array, Graph, compile_count
 
 
@@ -44,6 +44,14 @@ def test_the_same_graph_compiles_once():
     # The numbers in the arrays are not part of the program.
     (result,) = run(scaled(101.0), y, x)
     np.testing.assert_array_equal(numpy(result), [1011, 2022])
+
+
+@needs_metal
+def test_both_devices_are_counted():
+    x, y = array([1, 2]), array([10, 20])
+    assert compiles(lambda: run(scaled(104.0), x, y)) == 1
+    for expected in (1, 0):
+        assert compiles(lambda: run(scaled(104.0), x.to("metal"), y.to("metal"), device="metal")) == expected
 
 
 def test_unrelated_nodes_do_not_matter():

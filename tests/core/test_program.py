@@ -7,7 +7,7 @@ import threading
 
 import numpy as np
 import pytest
-from helpers import layer, run
+from helpers import layer, needs_metal, run
 from tensorops.tensorops_core import Graph
 
 
@@ -27,6 +27,14 @@ def test_a_layer_fuses_into_one_kernel():
 def test_source_is_c():
     g, y = layer_graph()
     assert "int32_t k0(" in g.source([y])
+
+
+@needs_metal
+def test_source_is_metal():
+    g, y = layer_graph()
+    assert "kernel void k0(" in g.source([y], device="metal")
+    assert g.kernel_count([y], device="metal") == 1
+    assert g.kernel_count([y], fuse=False, device="metal") == 5
 
 
 SCRIPT = """

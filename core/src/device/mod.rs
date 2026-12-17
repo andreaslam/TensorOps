@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod checks;
 pub mod cpu;
-#[cfg(target_os = "macos")]
+#[cfg_attr(not(target_os = "macos"), path = "no_metal.rs")]
 pub mod metal;
 
 use crate::codegen::printer::{BAD_INDEX, DIVIDED_BY_ZERO};
