@@ -202,6 +202,18 @@ impl Idx {
         })
     }
 
+    /// No number on the way to the value is further from 0 than this.
+    pub fn magnitude(&self) -> i64 {
+        self.terms.iter().fold(self.constant.saturating_abs(), |sum, (atom, k)| {
+            let inner = match atom {
+                Atom::Var { size, .. } => *size as i64,
+                Atom::Div(inner, c) | Atom::Mod(inner, c) => inner.magnitude().max(*c),
+                Atom::Assume { inner, .. } => inner.magnitude(),
+            };
+            sum.saturating_add(inner.saturating_mul(k.saturating_abs()))
+        })
+    }
+
     /// This with variable `id` replaced by `by`, simplified again. `by` must stay in the variable's
     /// range.
     pub fn substitute(&self, id: u32, by: &Idx) -> Idx {

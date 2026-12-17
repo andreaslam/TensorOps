@@ -2,7 +2,8 @@
 //!
 //! Compiled programs are kept on disk, so only the first run of a new program waits for clang.
 
-use crate::codegen::c::{c_source, BAD_INDEX, DIVIDED_BY_ZERO};
+use crate::codegen::c::c_source;
+use crate::codegen::printer::{BAD_INDEX, DIVIDED_BY_ZERO};
 use crate::device::{BufferId, Device};
 use crate::error::{Error, Result};
 use crate::lower::LoopNest;
