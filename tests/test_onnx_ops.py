@@ -87,6 +87,25 @@ def test_mod():
     same(ours([("Mod", "a b", "y")], {"a": U, "b": U[:, :1]}), U % U[:, :1])
 
 
+def test_division_rounds_once():
+    n = np.arange(1, 201, dtype=np.float32)
+    whole, by = (m.copy() for m in np.meshgrid(n, n, indexing="ij"))
+    nodes = [("Div", "a b", "q"), ("Cast", "q", "y", {"to": TensorProto.INT64})]
+    np.testing.assert_array_equal(ours(nodes, {"a": whole * by, "b": by}), whole.astype(np.int64))
+    np.testing.assert_array_equal(ours([("Div", "a b", "y")], {"a": whole, "b": by}), whole / by)
+
+
+def test_mod_of_decimals_is_exact():
+    n = np.arange(1, 201, dtype=np.float32)
+    whole, by = (m.copy() for m in np.meshgrid(n, n, indexing="ij"))
+    rng = np.random.default_rng(0)
+    a, b = rng.normal(size=(2, 50_000)).astype(np.float32) * np.array([[1000], [1]], np.float32)
+    under = np.nextafter(whole * by, np.float32(0))  # Just below a multiple, where the quotient rounds up.
+    for a, b in [(whole * by, by), (whole, by), (under, by), (-under, by), (a, b)]:
+        got = ours([("Mod", "a b", "y", {"fmod": 1})], {"a": a, "b": b})
+        np.testing.assert_array_equal(got, np.fmod(a, b))
+
+
 def test_mod_of_infinity():
     a = np.array([np.inf, 2, -2, 2, 0, np.nan], np.float32)
     b = np.array([2, np.inf, np.inf, -np.inf, np.inf, 1], np.float32)
@@ -116,6 +135,28 @@ def test_whole_powers_are_exact():
     a = np.array([3, -3, 2, 46340], np.int32)
     b = np.array([19, 3, 30, 2], np.int32)
     same(ours([("Pow", "a b", "y")], {"a": a, "b": b}), np.array([3**19, -27, 2**30, 46340**2], np.int32))
+
+
+def test_whole_powers_with_decimal_exponents():
+    a, b = (m.copy() for m in np.meshgrid(np.arange(-12, 13), np.arange(0, 6), indexing="ij"))
+    for dtype in (np.int32, np.int64):
+        got = ours([("Pow", "a b", "y")], {"a": a.astype(dtype), "b": b.astype(np.float32)})
+        np.testing.assert_array_equal(got, (a**b).astype(dtype))
+    big = np.array([16777217], np.int32)
+    same(ours([("Pow", "a b", "y")], {"a": big, "b": np.array([1], np.float32)}), big)
+    roots = ours([("Pow", "a b", "y")], {"a": np.array([10, 2], np.int32), "b": np.array([0.5, 0.5], np.float32)})
+    same(roots, np.array([3, 1], np.int32))
+
+
+def test_negative_powers_of_unsigned_numbers():
+    a, b = np.array([3, 1, 2], np.uint32), np.array([-1, -1, -2], np.int32)
+    same(ours([("Pow", "a b", "y")], {"a": a, "b": b}), np.array([0, 1, 0], np.uint32))
+
+
+def test_waves_of_large_numbers():
+    x = np.concatenate([np.linspace(-4096, 4096, 20_001), [1e4, 1e5]]).astype(np.float32)
+    got = ours([("Cos", "x", "y")], {"x": x})
+    np.testing.assert_allclose(got, np.cos(x.astype(np.float64)), atol=2e-6, rtol=0)
 
 
 # Several inputs
@@ -464,6 +505,12 @@ def test_range():
             check([("Range", "a b c", "y")], {"x": F}, constants=names)
 
 
+def test_triangle_of_booleans():
+    """How models often make the mask of attention."""
+    x = np.ones((4, 4), bool)
+    same(check([("Trilu", "x", "y", {"upper": 0})], {"x": x}), np.tri(4, dtype=bool))
+
+
 # Reductions
 
 REDUCTIONS = ["ReduceSum", "ReduceMean", "ReduceMax", "ReduceMin", "ReduceProd"]
@@ -545,6 +592,16 @@ def test_best_place(op):
                 check([(op, "x", "y", settings)], {"x": x})
                 check([(op, "x", "y", settings)], {"x": x.astype(np.int32)})
     check([(op, "x", "y")], {"x": x})
+
+
+def test_best_place_with_nan():
+    """It counts as the best, as in NumPy."""
+    x = np.array([[1, np.nan, 3], [np.nan, np.nan, 0], [1, 3, 2]], np.float32)
+    for op, want in [("ArgMax", np.argmax(x, 1)), ("ArgMin", np.argmin(x, 1))]:
+        same(ours([(op, "x", "y", {"axis": 1, "keepdims": 0})], {"x": x}), want)
+    last = {"axis": 1, "keepdims": 0, "select_last_index": 1}
+    same(ours([("ArgMax", "x", "y", last)], {"x": x}), np.array([1, 1, 1]))
+    same(ours([("Hardmax", "x", "y")], {"x": x}), np.eye(3, dtype=np.float32)[[1, 0, 1]])
 
 
 def test_best_place_among_the_smallest_whole_numbers():

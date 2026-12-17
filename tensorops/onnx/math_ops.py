@@ -17,6 +17,8 @@ def like(value, x: Node) -> Node:
     """A constant with the shape and type of a node."""
     if x.dtype == "u32":
         value %= 2**32  # -1 stands for the number that has the same effect.
+    if x.dtype == "bool":
+        value = bool(value)
     return const(value, x.shape, x.dtype)
 
 
@@ -51,7 +53,7 @@ def sub(a, b) -> Node:
 
 
 def div(a, b) -> Node:
-    return mul(a, apply("Recip", b)) if a.dtype == "f32" else binary("IDiv", a, b)
+    return binary("Div" if a.dtype == "f32" else "IDiv", a, b)
 
 
 def less(a, b) -> Node:
@@ -154,7 +156,9 @@ def cosh(x):
 
 
 def cos(x):
-    return apply("Sin", add(x, like(math.pi / 2, x)))
+    # Not sin(x + pi / 2): adding to a large x rounds it.
+    half = apply("Sin", mul(x, like(0.5, x)))
+    return sub(like(1.0, x), mul(like(2.0, x), mul(half, half)))
 
 
 def erf(x):
@@ -231,6 +235,20 @@ simple("BitwiseOr", 18, either)
 simple("BitwiseXor", 18, lambda a, b: binary("Xor", a, b))
 
 
+def rounding_error(a, b, product) -> Node:
+    """What has to be added to a * b, rounded as it is, to get the exact product (Dekker's method)."""
+
+    def halves(x):
+        # Each has at most 12 of the 24 digits, so multiplying two of them is exact.
+        scaled = mul(x, like(4097.0, x))
+        high = sub(scaled, sub(scaled, x))
+        return high, sub(x, high)
+
+    (a1, a2), (b1, b2) = halves(a), halves(b)
+    error = add(add(add(sub(mul(a1, b1), product), mul(a1, b2)), mul(a2, b1)), mul(a2, b2))
+    return where(less(absolute(error), like(math.inf, a)), error, like(0.0, a))  # Not for huge numbers.
+
+
 @operator("Mod", since=10)
 def mod(call, a, b):
     like_c = call.get("fmod", 0)  # Rounds the quotient as C does, towards 0.
@@ -238,8 +256,15 @@ def mod(call, a, b):
     if a.dtype == "f32":
         if not like_c and call.version < 28:
             raise call.unsupported("fmod=0 and decimals, which opset 28 introduced")
-        times = apply("Trunc", div(a, b))
-        rest = where(equal(times, like(0.0, a)), a, sub(a, mul(times, b)))  # 0 * inf would be nan.
+        # Exact as long as a / b is below 2^24.
+        times, zero = apply("Trunc", div(a, b)), like(0.0, a)
+        product = mul(times, b)
+        rest = sub(sub(a, product), rounding_error(times, b, product))
+        # If a / b was rounded up to a whole number, that is one b too many.
+        too_many = either(apply("And", less(zero, a), less(rest, zero)), apply("And", less(a, zero), less(zero, rest)))
+        back = where(less(a, zero), negative(absolute(b)), absolute(b))
+        rest = where(too_many, add(rest, back), rest)
+        rest = where(equal(times, zero), a, rest)  # 0 * inf would be nan.
     else:
         rest = apply("Mod", a, b)
     if like_c or a.dtype == "u32":
@@ -252,26 +277,30 @@ def mod(call, a, b):
 
 def whole_power(a, b):
     """a to the power b for whole numbers, by squaring."""
-    a, b = together(a, cast(b, a.dtype))
-    zero, one, two = like(0, a), like(1, a), like(2, a)
+    shape = _common_shape(a.shape, b.shape)
+    if shape is None:
+        raise ShapeError(f"shapes {a.shape} and {b.shape} do not broadcast")
+    a, b = _broadcast(a, shape), _broadcast(cast(b, "i64"), shape)
+    zero, one, two = like(0, a), like(1, a), like(2, b)
     # From 64 on, everything but 0, 1 and -1 has overflowed, and for those only odd or even matters.
     size = absolute(b)
-    left = where(less(size, like(64, a)), size, add(like(64, a), apply("Mod", size, two)))
+    left = where(less(size, like(64, b)), size, add(like(64, b), apply("Mod", size, two)))
     out, square = one, a
     for _ in range(7):
-        out = where(equal(apply("Mod", left, two), one), mul(out, square), out)
+        out = where(equal(apply("Mod", left, two), like(1, b)), mul(out, square), out)
         left, square = apply("IDiv", left, two), mul(square, square)
-    small = either(equal(a, one), equal(a, like(-1, a)))
-    return where(less(b, zero), where(small, out, zero), out)
+    small = equal(a, one) if a.dtype == "u32" else either(equal(a, one), equal(a, like(-1, a)))
+    return where(less(b, like(0, b)), where(small, out, zero), out)
 
 
 @operator("Pow", since=7)
 def power(call, a, b):
     """The result has the type of the first input."""
     if a.dtype != "f32":
-        if b.dtype != "f32" or b.op == "Const" and b.arg == int(b.arg):
+        if b.dtype != "f32":
             return whole_power(a, b)
-        return cast(power(call, cast(a, "f32"), b), a.dtype)
+        rounded = cast(power(call, cast(a, "f32"), b), a.dtype)
+        return where(equal(apply("Trunc", b), b), whole_power(a, b), rounded)
     return Pow.combine(Pow, *together(a, cast(b, "f32")))
 
 

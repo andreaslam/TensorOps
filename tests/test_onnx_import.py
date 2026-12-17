@@ -103,6 +103,20 @@ def test_types_we_do_not_have():
         import_onnx(proto)
 
 
+def test_decimals_too_large_for_the_model():
+    model = import_onnx(make([("Neg", "x", "y")], {"x": X}))
+    with pytest.raises(TypeError, match="'x'"):
+        model(np.full(X.shape, 1e300))
+    fine = np.full(X.shape, np.inf)
+    assert np.isneginf(model(fine).values).all()
+
+
+def test_whole_numbers_too_large_for_the_model():
+    model = import_onnx(make([("Neg", "x", "y")], {"x": np.array([1], np.int64)}))
+    with pytest.raises(TypeError, match="'x'"):
+        model(np.array([2.0**63]))
+
+
 def test_a_type_named_in_a_node():
     to = TensorProto.FLOAT16
     with pytest.raises(UnsupportedOpError, match="Cast.*float16.*NonZero"):  # Before anything runs.

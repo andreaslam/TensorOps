@@ -66,3 +66,16 @@ def test_a_definition_that_uses_itself():
     proto.opset_import.append(helper.make_opsetid("mine", 1))
     with pytest.raises(UnsupportedOpError, match="Loop"):
         import_onnx(proto)
+
+
+def test_functions_that_share_a_name():
+    """ONNX tells them apart by their overload."""
+    model = make([("F", "x", "z"), ("F", "z", "y")], {"x": np.array([1, 2], np.float32)})
+    model.opset_import.add(domain="mine", version=1)
+    for node, overload, op in zip(model.graph.node, ("sum", "product"), ("Add", "Mul")):
+        node.domain, node.overload = "mine", overload
+        body = [helper.make_node(op, ["a", "a"], ["b"])]
+        f = helper.make_function("mine", "F", ["a"], ["b"], body, model.opset_import[:1], overload=overload)
+        model.functions.append(f)
+    model.ir_version = 10
+    assert import_onnx(model)(np.array([1, 2], np.float32)).tolist() == [4, 16]

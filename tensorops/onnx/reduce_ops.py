@@ -108,6 +108,8 @@ def hardmax(call, x, axis):
 def first_place(call, best_of, axis, last=False) -> Node:
     """Where the largest element along an axis is. With `last`, the last of them if there are several."""
     best = equal(best_of, largest(best_of, [axis]))
+    if best_of.dtype == "f32":
+        best = either(best, apply("Ne", best_of, best_of))  # nan counts as the largest, and equals nothing.
     place = positions(call, best_of.shape, axis)
     if last:
         return largest(where(best, place, like(-1, place)), [axis])

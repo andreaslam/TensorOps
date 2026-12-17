@@ -102,8 +102,13 @@ def _converted(name, values, dtype) -> np.ndarray:
         raise TypeError(f"input {name!r} cannot hold values of type {values.dtype}")
     with np.errstate(invalid="ignore", over="ignore"):
         out = values.astype(dtype)
-    both_decimal = values.dtype.kind == out.dtype.kind == "f"
-    if not both_decimal and not np.array_equal(out, values):
+    if values.dtype.kind == out.dtype.kind == "f":
+        same = np.array_equal(np.isinf(out), np.isinf(values))
+    else:
+        # Whole numbers are compared as such: as decimals, 2^63 - 1 would equal 2^63.
+        back = out.astype(values.dtype)
+        same = np.array_equal(back, values) and (out.dtype.kind == "f" or not (values >= 2.0**63).any())
+    if not same:
         raise TypeError(f"input {name!r} must be {np.dtype(dtype)}, which cannot hold these {values.dtype} values")
     return out
 

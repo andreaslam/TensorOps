@@ -18,7 +18,7 @@ def expand(model, known=find) -> list[Step]:
     """The nodes of a model, with every one that is not `known` replaced by its definition if it has one."""
     opset = opset_of(model)
     steps = [Step(node, opset) for node in model.graph.node]
-    ours = {(f.domain, f.name): f for f in model.functions}
+    ours = {(f.domain, f.name, f.overload): f for f in model.functions}
     taken = _names(model)
     for _ in range(MAX_ROUNDS):
         types = None
@@ -29,7 +29,8 @@ def expand(model, known=find) -> list[Step]:
                 continue
             if types is None:
                 types = _types(model, steps)
-            body = ours.get((step.node.domain, step.node.op_type)) or _definition(step, types)
+            node = step.node
+            body = ours.get((node.domain, node.op_type, node.overload)) or _definition(step, types)
             out += [step] if body is None else _replace(step, body, taken)
         if len(out) == len(steps) and all(a is b for a, b in zip(out, steps)):
             break
