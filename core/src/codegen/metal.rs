@@ -302,9 +302,12 @@ fn matmul_kernel(nest: &LoopNest, mm: &Matmul) -> String {
             pointer(buf)
         )
     };
+    // Each run adds to the sums, which start at 0, so a sum can be done in pieces. By default a run would
+    // replace them.
     p.line(&format!(
         "constexpr auto shape = matmul2d_descriptor({TILE_ROWS}, {TILE_COLUMNS}, \
-         static_cast<int>(dynamic_extent), {left_turned}, {right_turned}, false);"
+         static_cast<int>(dynamic_extent), {left_turned}, {right_turned}, false, \
+         matmul2d_descriptor::mode::multiply_accumulate);"
     ));
     p.line(&format!("matmul2d<shape, execution_simdgroups<{TILE_SIMDGROUPS}>> product;"));
     // The result's type depends only on the operands' types, so operands at the first step make it.

@@ -309,3 +309,20 @@ def test_matmul_without_tensor_ops():
     with_units = np.array(eval(in_new_process(check)))
     without = np.array(eval(in_new_process(check, TENSOROPS_TENSOR_OPS="0")))
     np.testing.assert_allclose(with_units, without, rtol=1e-4, atol=1e-4)
+
+
+@needs_metal
+def test_matmul_whose_sum_is_cut_in_pieces():
+    """Like a convolution's weight gradient: the sum runs over images and places, which no single step can walk
+    in both operands, so the matrix units add up one image at a time."""
+    x, dy = spread_array(4, 64, 48), spread_array(4, 40, 64, seed=1)
+
+    def gradient(g, x, dy):
+        x = g.op("Expand", [g.op("Reshape", [x], [4, 64, 48, 1])], [4, 64, 48, 40])
+        dy = g.op("Permute", [dy], [0, 2, 1])
+        dy = g.op("Expand", [g.op("Reshape", [dy], [4, 64, 1, 40])], [4, 64, 48, 40])
+        total = g.op("ReduceSum", [g.op("Mul", [x, dy])], [0, 1])
+        return g.op("Reshape", [total], [48, 40])
+
+    want = np.einsum("bpc,bop->co", x.astype(np.float64), dy)
+    np.testing.assert_allclose(run(gradient, x, dy, device="metal"), want, rtol=1e-4, atol=1e-4)
