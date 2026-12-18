@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from helpers import ARRAY_DEVICES, DEVICES, in_new_process, layer, needs_metal, run
+from helpers import ARRAY_DEVICES, DEVICES, full, in_new_process, layer, needs_metal, run, run_many
 
 sys.path.insert(0, str(Path(__file__).parents[2] / "benchmarks"))
 import mnist_step  # noqa: E402
@@ -178,8 +178,10 @@ def test_debug_output_shows_speed_and_blocks():
 def test_metal_debug_output():
     code = 'run(matmul, np.ones((300, 200), np.float32), np.ones((200, 100), np.float32), device="metal")'
     text = in_new_process(code, TENSOROPS_DEBUG="2", errors=True)
-    assert "k0: threads 100x300x1, team 1" in text
+    assert "k0: matmul2d 300x100x200, groups 4x5x1" in text
     assert re.search(r"k0: .* ms, [\d.]+ GFLOP/s", text)
+    text = in_new_process(code, TENSOROPS_DEBUG="2", TENSOROPS_TENSOR_OPS="0", errors=True)
+    assert "k0: threads 100x300x1, team 1" in text
 
 
 GATHERED_SUM = """
@@ -234,3 +236,76 @@ def test_split_matches_unsplit():
     split = np.array(eval(in_new_process(SPLIT_CHECK)))
     whole = np.array(eval(in_new_process(SPLIT_CHECK, TENSOROPS_SPLIT="0")))
     np.testing.assert_allclose(split, whole, rtol=1e-4)
+
+
+def matmul_any(g, a, b):
+    """a @ b for matrices or batches of them, built from primitives."""
+    sa, sb = g.shape(a), g.shape(b)
+    *batch, rows, inner = sa
+    cols = sb[-1]
+    n = len(batch)
+    a = g.op("Expand", [g.op("Reshape", [a], [*batch, rows, 1, inner])], [*batch, rows, cols, inner])
+    b = g.op("Permute", [b], [*range(n), n + 1, n])
+    b = g.op("Expand", [g.op("Reshape", [b], [*batch, 1, cols, inner])], [*batch, rows, cols, inner])
+    total = g.op("ReduceSum", [g.op("Mul", [a, b])], [n + 2])
+    return g.op("Reshape", [total], [*batch, rows, cols])
+
+
+def spread_array(*shape, seed=0):
+    return np.random.default_rng(seed).standard_normal(shape).astype(np.float32)
+
+
+@needs_metal
+@pytest.mark.parametrize(
+    "left,right",
+    [((1, 33), (33, 65)), ((100, 300), (300, 70)), ((3, 5, 40, 48), (3, 5, 48, 64)), ((64, 96), (96, 48))],
+)
+def test_matmul_shapes(left, right):
+    a, b = spread_array(*left), spread_array(*right, seed=1)
+    got = run(matmul_any, a, b, device="metal")
+    want = np.matmul(a.astype(np.float64), b.astype(np.float64))
+    np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-4)
+
+
+@needs_metal
+def test_matmul_tail_and_layout():
+    x, w, bias = spread_array(100, 64), spread_array(64, 80, seed=1), spread_array(80, seed=2)
+
+    def tail(g, x, w, bias):
+        y = matmul_any(g, x, w)
+        y = g.op("Add", [y, g.op("Expand", [g.op("Reshape", [bias], [1, 80])], [100, 80])])
+        y = g.op("Where", [g.op("Lt", [full(g, 0.0, "f32", [100, 80]), y]), y, full(g, 0.0, "f32", [100, 80])])
+        turned = g.op("Permute", [y], [1, 0])
+        return [turned, g.op("ReduceSum", [turned], [0])]
+
+    turned, total = run_many(tail, x, w, bias, device="metal")
+    want = np.maximum(x.astype(np.float64) @ w + bias, 0).T
+    np.testing.assert_allclose(turned, want, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(total, want.sum(0, keepdims=True), rtol=1e-4, atol=1e-3)
+
+
+MATMUL_SOURCE = """
+g = Graph()
+a, b = g.buffer([256, 256], "f32"), g.buffer([256, 256], "f32")
+print("matmul2d" in g.source([matmul(g, a, b)], device="metal"))
+"""
+
+
+@needs_metal
+def test_matmuls_run_on_the_matrix_units():
+    assert in_new_process("from tensorops.tensorops_core import Graph\n" + MATMUL_SOURCE).strip() == "True"
+
+
+@needs_metal
+def test_matmul_without_tensor_ops():
+    code = "from tensorops.tensorops_core import Graph\n" + MATMUL_SOURCE
+    assert in_new_process(code, TENSOROPS_TENSOR_OPS="0").strip() == "False"
+    check = """
+    rng = np.random.default_rng(0)
+    a = rng.standard_normal((100, 300)).astype(np.float32)
+    b = rng.standard_normal((300, 70)).astype(np.float32)
+    print(run(matmul, a, b, device="metal").ravel().tolist())
+    """
+    with_units = np.array(eval(in_new_process(check)))
+    without = np.array(eval(in_new_process(check, TENSOROPS_TENSOR_OPS="0")))
+    np.testing.assert_allclose(with_units, without, rtol=1e-4, atol=1e-4)

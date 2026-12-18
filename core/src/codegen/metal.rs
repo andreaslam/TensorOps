@@ -7,7 +7,9 @@
 use super::printer::{used_helpers, Language, Printer, BAD_INDEX};
 use crate::dtype::{DType, Scalar};
 use crate::graph::UnaryOp;
+use crate::index::Idx;
 use crate::lower::{expressions, Expr, LoopNest, LoopVar, NestBuf};
+use crate::matmul::{Group, Matmul};
 use crate::scalar_ops::step_op;
 
 /// Where a kernel reports an error. The data uses the slots before this one.
@@ -57,8 +59,11 @@ pub fn metal_source(nests: &[LoopNest], exact: bool) -> String {
     let kernels: Vec<String> = nests.iter().map(|nest| kernel(nest, exact)).collect();
     // Otherwise Metal may join a multiply and an add in one kernel but not in another, and a value
     // computed in both would no longer equal itself.
-    let mut out =
-        String::from("#include <metal_stdlib>\n#pragma METAL fp contract(off)\nusing namespace metal;\n");
+    let mut out = String::from("#include <metal_stdlib>\n");
+    if nests.iter().any(|n| n.matmul.is_some()) {
+        out += TENSOR_HEADERS;
+    }
+    out += "#pragma METAL fp contract(off)\nusing namespace metal;\n";
     out += &used_helpers(&HELPERS, &kernels);
     for k in kernels {
         out += &format!("\n{k}");
@@ -66,20 +71,39 @@ pub fn metal_source(nests: &[LoopNest], exact: bool) -> String {
     out
 }
 
+/// What a kernel that uses the matrix units needs. Only Metal 4 has them.
+pub const TENSOR_HEADERS: &str = "#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+";
+
+/// Each group of threads computes this many rows and columns of a matrix product with the matrix units.
+pub const TILE_ROWS: usize = 64;
+pub const TILE_COLUMNS: usize = 32;
+/// Threads per group of a matrix product, in SIMD groups of 32.
+pub const TILE_SIMDGROUPS: usize = 4;
+
 /// The loops that become threads. A loop that runs once needs none.
 fn thread_loops(nest: &LoopNest) -> Vec<&LoopVar> {
     nest.loops.iter().filter(|l| l.size != 1).collect()
 }
 
 /// How many threads, or teams of them, run a nest: the last loop, the one before it, and all the others together.
+///
+/// For a matrix product it counts groups of threads instead: one for each tile of the result, and each
+/// batch.
 pub fn grid(nest: &LoopNest) -> [usize; 3] {
+    if let Some(mm) = &nest.matmul {
+        let batches = mm.batch.iter().map(|v| v.size).product();
+        return [mm.n.size.div_ceil(TILE_COLUMNS), mm.m.size.div_ceil(TILE_ROWS), batches];
+    }
     let mut sizes = thread_loops(nest).into_iter().rev().map(|l| l.size);
     [sizes.next().unwrap_or(1), sizes.next().unwrap_or(1), sizes.product()]
 }
 
 /// Whether every position, and every step on the way to it, fits in 32 bits. GPUs compute with those
 /// much faster: it halves the time of an MNIST step. The counters of a team go up to `team` too far.
-fn fits_i32(nest: &LoopNest) -> bool {
+pub fn fits_i32(nest: &LoopNest) -> bool {
     let passes = nest.reduce.iter().flat_map(|r| &r.passes);
     let loops = passes.clone().flat_map(|p| &p.loops).chain(&nest.loops);
     let mut largest =
@@ -181,6 +205,9 @@ impl Language for Metal {
 
 fn kernel(nest: &LoopNest, exact: bool) -> String {
     assert!(nest.block.is_empty(), "blocks are for the CPU");
+    if let Some(mm) = &nest.matmul {
+        return matmul_kernel(nest, mm);
+    }
     let metal = Metal { index_type: if fits_i32(nest) { "int" } else { "long" } };
     let mut p = Printer::new(&metal, "acc".into());
     print_position(&mut p, nest, &metal);
@@ -235,6 +262,111 @@ fn kernel(nest: &LoopNest, exact: bool) -> String {
         parameters.push("uint3 gid [[thread_position_in_grid]]".into());
     }
     format!("{attribute}kernel void {}({}) {{\n{}}}\n", nest.name, parameters.join(", "), p.text)
+}
+
+/// A matrix product on the matrix units. Each group of threads multiplies one tile of rows of the left
+/// operand by one tile of columns of the right one. Then every thread finishes the elements it holds with
+/// the rest of the kernel, such as a bias and an activation, and stores them wherever the kernel says.
+fn matmul_kernel(nest: &LoopNest, mm: &Matmul) -> String {
+    assert!(fits_i32(nest), "the matrix units count with 32 bits");
+    let metal = Metal { index_type: "int" };
+    let mut p = Printer::new(&metal, "acc".into());
+    unpack(&mut p, &mm.batch, "tgid.z");
+    // `in` buffers are read only, but the matrix units take plain pointers.
+    let pointer = |buf: usize| format!("(device float *)in{buf}");
+    let (m, n, k) = (mm.m.size, mm.n.size, mm.k.size);
+    let [m_step, left_k] = mm.left.strides;
+    let [right_k, n_step] = mm.right.strides;
+    // The matrix units read the innermost direction of each operand from consecutive memory: a step of the
+    // sum on the left, and a column on the right. Either can be read transposed instead.
+    let left_turned = m_step == 1 && left_k != 1;
+    let right_turned = right_k == 1 && n_step != 1;
+    let row0 = format!("int(tgid.y) * {TILE_ROWS}");
+    let column0 = format!("int(tgid.x) * {TILE_COLUMNS}");
+    // Extents and strides list the innermost direction first.
+    let left = match left_turned {
+        true => ((m, k), (1, left_k), format!("{row0}, 0")),
+        false => ((k, m), (1, m_step), format!("0, {row0}")),
+    };
+    let right = match right_turned {
+        true => ((k, n), (1, n_step), format!("0, {column0}")),
+        false => ((n, k), (1, right_k), format!("{column0}, 0")),
+    };
+    debug_assert!(left_turned || left_k == 1, "find_matmul checks the strides");
+    debug_assert!(right_turned || n_step == 1, "find_matmul checks the strides");
+    let tensor = |name: &str, buf: usize, base: &Idx, shape: &((usize, usize), (i64, i64), String)| {
+        let ((e0, e1), (s0, s1), at) = shape;
+        format!(
+            "tensor<device float, dextents<int32_t, 2>, tensor_inline> {name}_all({} + ({base}), \
+             dextents<int32_t, 2>({e0}, {e1}), array<int32_t, 2>{{{s0}, {s1}}});\nauto {name} = {name}_all.slice({at});",
+            pointer(buf)
+        )
+    };
+    p.line(&format!(
+        "constexpr auto shape = matmul2d_descriptor({TILE_ROWS}, {TILE_COLUMNS}, \
+         static_cast<int>(dynamic_extent), {left_turned}, {right_turned}, false);"
+    ));
+    p.line(&format!("matmul2d<shape, execution_simdgroups<{TILE_SIMDGROUPS}>> product;"));
+    // The result's type depends only on the operands' types, so operands at the first step make it.
+    let first = |base: &Idx| {
+        mm.outer_k.iter().fold(base.clone(), |at, v| at.substitute(v.id, &Idx::constant(0)))
+    };
+    for line in tensor("left0", mm.left.buf, &first(&mm.left.base), &left).lines() {
+        p.line(line);
+    }
+    for line in tensor("right0", mm.right.buf, &first(&mm.right.base), &right).lines() {
+        p.line(line);
+    }
+    p.line("auto sums = product.get_destination_cooperative_tensor<decltype(left0), decltype(right0), float>();");
+    p.line("#pragma unroll");
+    p.line("for (uint16_t i = 0; i < sums.get_capacity(); i++) if (sums.is_valid_element(i)) sums[i] = 0;");
+    p.open_loops(&mm.outer_k);
+    for line in tensor("left", mm.left.buf, &mm.left.base, &left).lines() {
+        p.line(line);
+    }
+    for line in tensor("right", mm.right.buf, &mm.right.base, &right).lines() {
+        p.line(line);
+    }
+    p.line("product.run(left, right, sums);");
+    p.close(mm.outer_k.len());
+    p.open("for (uint16_t i = 0; i < sums.get_capacity(); i++)");
+    p.line("if (!sums.is_valid_element(i)) continue;");
+    p.line("auto at = sums.get_multidimensional_index(i);");
+    p.line(&format!("const int column = {column0} + at[0], row = {row0} + at[1];"));
+    p.line(&format!("if (row >= {m} || column >= {n}) continue;"));
+    unpack_group(&mut p, &mm.m, "row");
+    unpack_group(&mut p, &mm.n, "column");
+    p.line("const float acc = sums[i];");
+    p.push_scope();
+    let value = p.value(&nest.value);
+    p.line(&format!("out[{}] = {value};", nest.store_at));
+    p.pop_scope();
+    p.close(1);
+    let parameter = |(i, buf): (usize, &NestBuf)| match i {
+        0 => format!("device {} *out [[buffer(0)]]", metal.type_name(buf.dtype)),
+        _ => format!("device const {} *in{i} [[buffer({i})]]", metal.type_name(buf.dtype)),
+    };
+    let mut parameters: Vec<String> = nest.bufs.iter().enumerate().map(parameter).collect();
+    if p.text.contains("(error, ") {
+        parameters.push(format!("device atomic_int *error [[buffer({ERROR_SLOT})]]"));
+    }
+    parameters.push("uint3 tgid [[threadgroup_position_in_grid]]".into());
+    format!("kernel void {}({}) {{\n{}}}\n", nest.name, parameters.join(", "), p.text)
+}
+
+/// Turns one number back into the variables it counts, the last one changing fastest.
+fn unpack(p: &mut Printer, vars: &[LoopVar], from: &str) {
+    let mut after = 1;
+    for (i, LoopVar { id, size }) in vars.iter().enumerate().rev() {
+        let at = if after == 1 { from.to_string() } else { format!("({from}) / {after}") };
+        let at = if i == 0 { at } else { format!("{at} % {size}") };
+        p.line(&format!("const int v{id} = {at};"));
+        after *= size;
+    }
+}
+
+fn unpack_group(p: &mut Printer, group: &Group, from: &str) {
+    unpack(p, &group.vars, from);
 }
 
 /// Turns the number of a thread back into loop variables.

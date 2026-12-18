@@ -3,10 +3,11 @@
 //! On Apple chips the GPU uses the same memory as the CPU, so writing and reading are plain copies.
 //! macOS keeps compiled kernels on disk itself.
 
-use crate::codegen::metal::{grid, metal_source, ERROR_SLOT};
+use crate::codegen::metal::{fits_i32, grid, metal_source, ERROR_SLOT, TENSOR_HEADERS, TILE_SIMDGROUPS};
 use crate::device::{kernel_error, BufferId, Device};
 use crate::error::{Error, Result};
 use crate::lower::LoopNest;
+use crate::matmul::{find_matmul, MatmulRules};
 use crate::split::SplitRules;
 use crate::team::{team_up, TeamRules};
 use objc2::rc::{autoreleasepool, Retained};
@@ -15,7 +16,7 @@ use objc2_foundation::{NSError, NSString};
 use objc2_metal::{
     MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
     MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice,
-    MTLDevice, MTLLibrary, MTLResourceOptions, MTLSize,
+    MTLDevice, MTLLanguageVersion, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 use std::collections::HashMap;
 use std::ffi::c_int;
@@ -34,6 +35,18 @@ const TEAMS: TeamRules = TeamRules { size: 256, max_outputs: 2048, min_steps: 25
 /// Only a reduce with very few outputs leaves the GPU idle. With 8,192 outputs a split already made an MNIST
 /// layer 10 times slower, because the pieces are read far apart. Teams cover most short cases; splitting
 /// matters most where a team cannot be used, such as a sum that reads through Gather.
+/// Smaller matrices are not worth a kernel of their own on the matrix units.
+const MATMULS: MatmulRules = MatmulRules { min_m: 32, min_n: 32, min_k: 32 };
+/// Compiles only where Metal 4's matrix units are available. Checked once, when the device is made.
+const MATRIX_CHECK: &str = "kernel void check(device float *a [[buffer(0)]], uint3 tgid [[threadgroup_position_in_grid]]) {
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> t(a, dextents<int32_t, 2>(64, 64));
+    constexpr auto shape = matmul2d_descriptor(64, 32, static_cast<int>(dynamic_extent), false, false, false);
+    matmul2d<shape, execution_simdgroups<4>> product;
+    auto left = t.slice(0, 0);
+    auto right = t.slice(0, 0);
+    product.run(left, right, t);
+}
+";
 const SPLITS: SplitRules = SplitRules { max_outputs: 2048, min_steps: 4096, pieces: 32 };
 
 struct Memory {
@@ -58,8 +71,9 @@ struct Kernel {
     slots: Vec<usize>,
     threads: MTLSize,
     group: MTLSize,
-    /// Whether `threads` counts whole groups, each working on one sum.
-    teams: bool,
+    /// Whether `threads` counts whole groups of threads, which work together on a sum or on a tile of a
+    /// matrix product.
+    groups: bool,
 }
 
 pub struct MetalProgram {
@@ -80,6 +94,8 @@ pub struct MetalDevice {
     buffers: Mutex<HashMap<u64, Memory>>,
     next_buffer: AtomicU64,
     exact: bool,
+    /// Whether matrix products run on the matrix units.
+    tensor_ops: bool,
 }
 
 fn message(e: &NSError) -> String {
@@ -95,7 +111,13 @@ impl MetalDevice {
             let device = MTLCreateSystemDefaultDevice().ok_or_else(missing)?;
             let queue = device.newCommandQueue().ok_or_else(missing)?;
             let buffers = Mutex::default();
-            Ok(MetalDevice { device, queue, buffers, next_buffer: AtomicU64::new(0), exact })
+            let mut gpu =
+                MetalDevice { device, queue, buffers, next_buffer: AtomicU64::new(0), exact, tensor_ops: false };
+            let wanted = std::env::var("TENSOROPS_TENSOR_OPS").ok().as_deref() != Some("0");
+            // They add floats in another order, and older Macs do not have them.
+            let source = format!("#include <metal_stdlib>\n{TENSOR_HEADERS}using namespace metal;\n{MATRIX_CHECK}");
+            gpu.tensor_ops = wanted && !exact && gpu.build(&source).is_ok();
+            Ok(gpu)
         })
     }
 
@@ -142,6 +164,9 @@ impl MetalDevice {
         // setting `mathMode`, but older ones only know this name.
         #[allow(deprecated)]
         options.setFastMathEnabled(false);
+        if source.contains("matmul2d") {
+            options.setLanguageVersion(MTLLanguageVersion::Version4_0);
+        }
         self.device
             .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
             .map_err(|e| Error::Compile { source: source.into(), stderr: message(&e) })
@@ -164,7 +189,9 @@ impl MetalDevice {
             )));
         }
         let most = pipeline.maxTotalThreadsPerThreadgroup();
-        let group = if nest.team > 1 {
+        let group = if nest.matmul.is_some() {
+            MTLSize { width: TILE_SIMDGROUPS * pipeline.threadExecutionWidth(), height: 1, depth: 1 }
+        } else if nest.team > 1 {
             MTLSize { width: nest.team, height: 1, depth: 1 }
         } else if height == 1 && depth == 1 {
             MTLSize { width: most, height: 1, depth: 1 }
@@ -178,7 +205,7 @@ impl MetalDevice {
             slots: nest.bufs.iter().map(|b| b.slot).collect(),
             threads: MTLSize { width, height, depth },
             group,
-            teams: nest.team > 1,
+            groups: nest.team > 1 || nest.matmul.is_some(),
         })
     }
 }
@@ -236,12 +263,22 @@ impl Device for MetalDevice {
         (!self.exact).then_some(SPLITS)
     }
 
-    fn optimise(&self, nest: LoopNest) -> Vec<LoopNest> {
+    fn optimise(&self, mut nest: LoopNest) -> Vec<LoopNest> {
+        if self.tensor_ops && fits_i32(&nest) {
+            nest.matmul = find_matmul(&nest, &MATMULS);
+            if nest.matmul.is_some() {
+                return vec![nest];
+            }
+        }
         vec![team_up(nest, &TeamRules { exact: self.exact, ..TEAMS })]
     }
 
     fn describe(&self, nest: &LoopNest) -> String {
         let [width, height, depth] = grid(nest);
+        if let Some(mm) = &nest.matmul {
+            let (m, n, k) = (mm.m.size, mm.n.size, mm.k.size);
+            return format!("matmul2d {m}x{n}x{k}, groups {width}x{height}x{depth}");
+        }
         format!("threads {width}x{height}x{depth}, team {}", nest.team)
     }
 
@@ -291,7 +328,7 @@ impl Device for MetalDevice {
                     let offset = i * size_of::<c_int>();
                     encoder.setBuffer_offset_atIndex(Some(&exe.errors.buffer), offset, ERROR_SLOT);
                 }
-                if kernel.teams {
+                if kernel.groups {
                     encoder.dispatchThreadgroups_threadsPerThreadgroup(kernel.threads, kernel.group);
                 } else {
                     encoder.dispatchThreads_threadsPerThreadgroup(kernel.threads, kernel.group);
@@ -325,6 +362,7 @@ mod tests {
     use crate::graph::{BinaryOp, Graph, ReduceOp, UnaryOp};
     use crate::interp::{eval, HostTensor};
     use crate::program::{Options, Program};
+    use crate::testing::layer;
     use std::collections::HashMap;
 
     fn gpu() -> MetalDevice {
@@ -349,6 +387,33 @@ mod tests {
                 assert!(back.iter().all(|&x| x == 7));
                 d.free(b);
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a Metal GPU"]
+    fn matmuls_use_the_matrix_units_and_agree_with_the_interpreter() {
+        let d = gpu();
+        let mut g = Graph::new();
+        let x = g.buffer(&[64, 96], DType::F32).unwrap();
+        let w = g.buffer(&[96, 48], DType::F32).unwrap();
+        let b = g.buffer(&[48], DType::F32).unwrap();
+        // A bias and an activation after the sum, which must run before the store.
+        let y = layer(&mut g, x, w, b).unwrap();
+        let spread = |n: usize, k: f32| (0..n).map(|i| ((i * 37 % 101) as f32 - 50.0) * k).collect::<Vec<_>>();
+        let inputs: HashMap<u32, HostTensor> = HashMap::from([
+            (0, HostTensor::f32s(&[64, 96], &spread(64 * 96, 0.01))),
+            (1, HostTensor::f32s(&[96, 48], &spread(96 * 48, 0.02))),
+            (2, HostTensor::f32s(&[48], &spread(48, 0.1))),
+        ]);
+        let want = eval(&g, &[y], &inputs).unwrap().outputs.remove(0);
+        let options = Options { fuse: true, debug: 0, split: true };
+        let p = Program::compile(&d, &mut g, &[y], &options).unwrap();
+        assert!(p.source().contains("matmul2d"), "{}", p.source());
+        let got = p.run(&d, &inputs).unwrap().outputs.remove(0);
+        for (a, b) in got.data.iter().zip(&want.data) {
+            let (Scalar::F32(a), Scalar::F32(b)) = (a, b) else { panic!() };
+            assert!((a - b).abs() <= 1e-4 * (1.0 + b.abs()), "{a} against {b}");
         }
     }
 
