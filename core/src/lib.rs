@@ -13,6 +13,7 @@ pub mod graph;
 pub mod index;
 pub mod interp;
 pub mod lower;
+pub mod matmul;
 pub mod program;
 #[cfg(feature = "python")]
 mod python;

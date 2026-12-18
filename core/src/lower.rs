@@ -7,6 +7,7 @@
 use crate::dtype::{DType, Scalar};
 use crate::graph::{BinaryOp, Graph, NodeId, Op, ReduceOp, UnaryOp};
 use crate::index::{flatten, through_movement, Idx, InRange};
+use crate::matmul::Matmul;
 use crate::scalar_ops::reduce_start;
 use crate::schedule::{value_of, KernelSpec};
 use std::collections::{HashMap, HashSet};
@@ -135,6 +136,8 @@ pub struct LoopNest {
     /// How many GPU threads share the first loop of the reduce. Each adds up its own part. 1 means that
     /// nothing is shared.
     pub team: usize,
+    /// Set by a device that runs this kernel as a matrix multiplication on its matrix units.
+    pub matmul: Option<Matmul>,
     /// The first number that no variable uses yet.
     pub next_var: u32,
 }
@@ -187,6 +190,7 @@ pub fn lower(
         store_at: flatten(&root.shape, &at),
         value,
         team: 1,
+        matmul: None,
         next_var: state.next_var,
     }
 }
