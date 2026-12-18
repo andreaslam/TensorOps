@@ -83,6 +83,9 @@ pub const TILE_COLUMNS: usize = 32;
 /// Threads per group of a matrix product, in SIMD groups of 32.
 pub const TILE_SIMDGROUPS: usize = 4;
 
+/// Threads come in rows this wide. A narrower last loop leaves most of each row idle.
+const ROW: usize = 32;
+
 /// The loops that become threads. A loop that runs once needs none.
 fn thread_loops(nest: &LoopNest) -> Vec<&LoopVar> {
     nest.loops.iter().filter(|l| l.size != 1).collect()
@@ -97,8 +100,19 @@ pub fn grid(nest: &LoopNest) -> [usize; 3] {
         let batches = mm.batch.iter().map(|v| v.size).product();
         return [mm.n.size.div_ceil(TILE_COLUMNS), mm.m.size.div_ceil(TILE_ROWS), batches];
     }
+    if in_one_line(nest) {
+        return [thread_loops(nest).iter().map(|l| l.size).product(), 1, 1];
+    }
     let mut sizes = thread_loops(nest).into_iter().rev().map(|l| l.size);
     [sizes.next().unwrap_or(1), sizes.next().unwrap_or(1), sizes.product()]
+}
+
+/// Whether the threads are numbered in one line, from which each works out all its loop variables. That is
+/// for a last loop narrower than a row of threads, such as the 3 pixels of a convolution's window.
+fn in_one_line(nest: &LoopNest) -> bool {
+    let loops = thread_loops(nest);
+    let all: usize = loops.iter().map(|l| l.size).product();
+    nest.team == 1 && loops.len() > 1 && loops.last().is_some_and(|l| l.size < ROW) && all <= u32::MAX as usize
 }
 
 /// Whether every position, and every step on the way to it, fits in 32 bits. GPUs compute with those
@@ -271,7 +285,7 @@ fn matmul_kernel(nest: &LoopNest, mm: &Matmul) -> String {
     assert!(fits_i32(nest), "the matrix units count with 32 bits");
     let metal = Metal { index_type: "int" };
     let mut p = Printer::new(&metal, "acc".into());
-    unpack(&mut p, &mm.batch, "tgid.z");
+    unpack(&mut p, &mm.batch, "tgid.z", "int");
     // `in` buffers are read only, but the matrix units take plain pointers.
     let pointer = |buf: usize| format!("(device float *)in{buf}");
     let (m, n, k) = (mm.m.size, mm.n.size, mm.k.size);
@@ -358,23 +372,27 @@ fn matmul_kernel(nest: &LoopNest, mm: &Matmul) -> String {
 }
 
 /// Turns one number back into the variables it counts, the last one changing fastest.
-fn unpack(p: &mut Printer, vars: &[LoopVar], from: &str) {
+fn unpack(p: &mut Printer, vars: &[LoopVar], from: &str, ty: &str) {
     let mut after = 1;
     for (i, LoopVar { id, size }) in vars.iter().enumerate().rev() {
         let at = if after == 1 { from.to_string() } else { format!("({from}) / {after}") };
         let at = if i == 0 { at } else { format!("{at} % {size}") };
-        p.line(&format!("const int v{id} = {at};"));
+        p.line(&format!("const {ty} v{id} = {at};"));
         after *= size;
     }
 }
 
 fn unpack_group(p: &mut Printer, group: &Group, from: &str) {
-    unpack(p, &group.vars, from);
+    unpack(p, &group.vars, from, "int");
 }
 
 /// Turns the number of a thread back into loop variables.
 fn print_position(p: &mut Printer, nest: &LoopNest, metal: &Metal) {
     let loops = thread_loops(nest);
+    if in_one_line(nest) {
+        let vars: Vec<LoopVar> = loops.into_iter().cloned().collect();
+        return unpack(p, &vars, "gid.x", metal.index_type);
+    }
     let outermost = loops.first().map(|l| l.id);
     let mut before = 1;
     for (i, LoopVar { id, size }) in loops.into_iter().rev().enumerate() {
@@ -423,8 +441,8 @@ mod tests {
     fn a_layer_reads_like_hand_written_metal() {
         let mut g = Graph::new();
         let x = g.buffer(&[8, 6], DType::F32).unwrap();
-        let w = g.buffer(&[6, 5], DType::F32).unwrap();
-        let b = g.buffer(&[5], DType::F32).unwrap();
+        let w = g.buffer(&[6, 40], DType::F32).unwrap();
+        let b = g.buffer(&[40], DType::F32).unwrap();
         let y = layer(&mut g, x, w, b).unwrap();
         let s = source(&g, y);
         assert_lines(
@@ -435,7 +453,7 @@ mod tests {
                 "const int v0 = gid.y;",
                 "for (int v2 = 0; v2 < 6; v2++) {",
                 "acc = fma(t0, t1, acc);",
-                "out[5*v0 + v1] = ",
+                "out[40*v0 + v1] = ",
             ],
         );
         assert_eq!(s.matches("for (").count(), 1, "{s}");
@@ -451,11 +469,24 @@ mod tests {
     }
 
     #[test]
+    fn a_narrow_last_loop_puts_the_threads_in_one_line() {
+        // Otherwise a group of threads 32 wide would have only 3 of them at work in each row.
+        let mut g = Graph::new();
+        let x = g.buffer(&[64, 9, 3], DType::F32).unwrap();
+        let y = g.unary(UnaryOp::Exp, x).unwrap();
+        assert_eq!(grid(&nests(&g, y)[0]), [1728, 1, 1]);
+        assert_lines(
+            &source(&g, y),
+            &["const int v2 = gid.x % 3;", "const int v1 = (gid.x) / 3 % 9;", "const int v0 = (gid.x) / 27;"],
+        );
+    }
+
+    #[test]
     fn four_loops_unpack_the_third_coordinate() {
         let mut g = Graph::new();
-        let x = g.buffer(&[2, 3, 4, 5], DType::F32).unwrap();
+        let x = g.buffer(&[2, 3, 4, 40], DType::F32).unwrap();
         let y = g.unary(UnaryOp::Exp, x).unwrap();
-        assert_eq!(grid(&nests(&g, y)[0]), [5, 4, 6]);
+        assert_eq!(grid(&nests(&g, y)[0]), [40, 4, 6]);
         assert_lines(
             &source(&g, y),
             &[
