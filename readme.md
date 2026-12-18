@@ -14,7 +14,7 @@ does not call a library for the maths. It writes down what you asked for, joins 
 together, writes C or Metal code for them, compiles it, and runs it on every CPU core or on the GPU.
 
 A whole MNIST training step (the network, the loss, the gradients and the AdamW update) becomes one
-program of 57 loops. It takes about 2.8 ms on the GPU of a Mac and 4.3 ms on its CPU. The same compiler
+program of 57 loops (62 on the GPU, which cuts five long sums in two). It takes about 2.8 ms on the GPU of a Mac and 4.3 ms on its CPU. The same compiler
 runs a pretrained ResNet-50 in 20 ms per image on the GPU and 27 ms on the CPU.
 
 ## Quick start
@@ -228,8 +228,9 @@ of 1024, AdamW. Measured on an Apple M5 Pro in December 2026, against PyTorch 2.
 | TensorOps 1.0, OpenCL | about 510 ms | did not train |
 | TensorOps 1.0, MLX | about 650 ms | did not train |
 
-- Step times are medians, from setting the batch to reading the loss. On the GPU, 1.1 ms of the 2.8 is
-  Python building the step; the compiled program takes 1.65 ms.
+- Step times are medians, from setting the batch to reading the loss. On the GPU, 1.65 ms of the 2.8 is
+  spent in the core, moving the batch in and running the program, and the rest in Python building the
+  step.
 - Accuracy is the mean of three seeds. Both libraries had the same starting weights and the same batches.
 - The first step also builds the program. The first time ever, that takes about 0.6 s on the CPU and 0.14 s
   on the GPU. Once the compiled program is on disk, it takes about 30 ms and 17 ms.
@@ -253,7 +254,7 @@ for 14 epochs with Adadelta. Both libraries had the same starting weights and th
 | | One training step | Test accuracy after 14 epochs |
 |---|---|---|
 | **TensorOps, GPU** | **9.0 ms** | **99.10%** (99.15, 99.11, 99.04) |
-| **TensorOps, CPU** | **34 ms** | **99.23%** (one seed) |
+| **TensorOps, CPU** | **31 to 34 ms** | **99.23%** (one seed) |
 | PyTorch, GPU | 3.2 ms | 99.17% (99.18, 99.16, 99.18) |
 | PyTorch, CPU | 19 ms | not measured |
 
@@ -274,23 +275,23 @@ every result against the first to 1e-4. Times are medians on an Apple M5 Pro.
 
 | | All off | Split only | Matrix units only | Reuse only | All on | All on, without the window matrix |
 |---|---|---|---|---|---|---|
-| CNN step, GPU | 18.3 ms | 18.2 ms | 9.2 ms | 18.5 ms | **9.0 ms** | 10.9 ms |
-| CNN step, CPU | 31.9 ms | 34.0 ms | 34.5 ms | 34.2 ms | **34.4 ms** | 33.7 ms |
-| MLP step, GPU | 2.13 ms | 2.12 ms | 1.08 ms | 2.12 ms | **1.07 ms** | 1.06 ms |
-| ResNet-50, GPU | 31.7 ms | 31.7 ms | 19.8 ms | 30.7 ms | **19.9 ms** | 21.9 ms |
-| ResNet-50, CPU | 27.2 ms | 27.7 ms | 27.3 ms | 26.5 ms | **26.7 ms** | 26.6 ms |
+| CNN step, GPU | 18.3 ms | 18.2 ms | 9.2 ms | 18.5 ms | **9.0 ms** | 10.7 ms |
+| CNN step, CPU | 31.9 ms | 34.0 ms | 34.5 ms | 34.2 ms | **34.4 ms** | 31.2 ms |
+| MLP step, GPU | 2.13 ms | 2.12 ms | 1.08 ms | 2.12 ms | **1.07 ms** | 1.05 ms |
+| ResNet-50, GPU | 31.7 ms | 31.7 ms | 19.8 ms | 30.7 ms | **19.9 ms** | 21.5 ms |
+| ResNet-50, CPU | 27.2 ms | 27.7 ms | 27.3 ms | 26.5 ms | **26.7 ms** | 26.3 ms |
 | MobileNetV2, GPU | 12.6 ms | 12.6 ms | 12.3 ms | 11.1 ms | **11.6 ms** | 10.9 ms |
-| MobileNetV2, CPU | 10.7 ms | 10.7 ms | 10.4 ms | 10.6 ms | **10.3 ms** | 10.4 ms |
+| MobileNetV2, CPU | 10.7 ms | 10.7 ms | 10.4 ms | 10.6 ms | **10.3 ms** | 10.2 ms |
 | CNN step, GPU memory | 203 MB | 204 MB | 203 MB | 163 MB | **163 MB** | 123 MB |
 | ResNet-50, GPU memory | 220 MB | 220 MB | 220 MB | 197 MB | **197 MB** | 138 MB |
 
-- The MLP step here is the compiled program alone (`benchmarks/mnist_step.py`), without the Python that
-  builds it. The models are one image at a time.
+- The MLP step here is built straight from primitives, with its arrays kept on the device
+  (`benchmarks/mnist_step.py`), so it leaves out the Tensor API's Python. The models are one image at a time.
 - On the CPU, only sharing memory applies, and it does not change the speed. So the CPU rows show how much
-  times vary from run to run: about 10%. The first CNN CPU number read 45 ms in that run, and 31 to 32 ms
+  times vary from run to run: about 10%, so the 8% between the CPU's first and last columns is noise. The first CNN CPU number read 45 ms in that run, and 31 to 32 ms
   in three more. MobileNetV2's GPU row varies the same way: none of its convolutions get a window matrix.
 - The last column is commit `a17a5f9`'s convolution on today's compiler: everything else, without the
-  window matrix. The matrix costs memory as well as saving time.
+  window matrix, and checked against everything off too. The matrix costs memory as well as saving time.
 - The goals for this stage were 8 ms for the CNN step and 10 ms for ResNet-50 on the GPU. Neither was met.
   In the CNN step, the slowest kernels are the gradient of conv2's weights (0.9 ms), which the matrix units
   add up in 64 pieces, and copying the window matrix (0.7 ms). ResNet-50 runs about 100 kernels per image
@@ -305,8 +306,8 @@ units and then finishes each element with whatever else the loop did, such as ad
 that multiplies at about 5,000 GFLOP/s, against about 550 for the ordinary kernels.
 
 **Splitting long sums (`TENSOROPS_SPLIT`).** A sum with few results and many steps gives the GPU only a
-few threads to run. The compiler cuts such a sum in two: first many partial sums, then their total. One sum
-of 10 million numbers went from 1.2 s to 3 ms. Sums with more than 2,048 results are left alone: cutting
+few threads to run. The compiler cuts such a sum in two: first many partial sums, then their total. The kernels
+of one sum of 10 million numbers went from 1.2 s to 3 ms. Sums with more than 2,048 results are left alone: cutting
 those made a layer of the MNIST network ten times slower.
 
 **A matrix for convolutions** (no switch: the "before" is commit `a17a5f9`). A convolution reads its image
@@ -345,7 +346,7 @@ most of ResNet-50's: its weights.
   `spawn`, or use the CPU in them.
 - **Numbers below 1.2e-38** can become 0 on the GPU.
 - **Loops over more than 4,294,967,295 elements** do not run on the GPU. They raise an error.
-- **Fast convolutions on the CPU.** They are correct, but a CNN step takes 34 ms against PyTorch's 19.
+- **Fast convolutions on the CPU.** They are correct, but a CNN step takes 31 to 34 ms against PyTorch's 19.
 - **Recurrent layers, transposed convolutions, resizing,** and batch normalisation while training.
 - **Training an imported model.** It can only be run.
 - **16-bit and 64-bit decimals, and 8-bit and 16-bit integers.** The error names the type.

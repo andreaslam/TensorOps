@@ -56,11 +56,11 @@ def memory_of_calls():
 def cnn(device, memory=False):
     """The median of 50 training steps after 5 to warm up, and the losses to check."""
     import mnist_cnn
-    from tensorops import rng
+    from tensorops import rng as tensor_rng
     from tensorops.optim import Adadelta
 
     used = memory_of_calls() if memory else []
-    rng.seed(1)  # The same dropout in every process.
+    tensor_rng.seed(1)  # The same dropout in every process.
     model = mnist_cnn.CNN(seed=1, device=device)
     optim = Adadelta(model.weights, lr=1.0)
     rng = np.random.default_rng(0)
@@ -131,7 +131,9 @@ def main():
     print("|---" * (len(settings) + 1) + "|")
     failures = []
     for row, (what, device) in ROWS.items():
-        cells, first = [], None
+        cells = []
+        # Every column is checked against everything off, measured even when it is not shown.
+        first = None if "all off" in settings else np.array(in_new_process(what, device, [])[1])
         for setting, on in settings.items():
             value, check = in_new_process(what, device, on)
             first = first if first is not None else np.array(check)

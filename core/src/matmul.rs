@@ -105,7 +105,9 @@ pub fn find_matmul(nest: &LoopNest, rules: &MatmulRules) -> Option<Matmul> {
     let left_strides = [innermost(&m, left_at), innermost(&k, left_at)];
     let right_strides = [innermost(&k, right_at), innermost(&n, right_at)];
     // The matrix units read one of the two directions of each operand from consecutive memory.
-    if !left_strides.contains(&1) || !right_strides.contains(&1) {
+    // Apple does not say that the matrix units take a negative step, as a reversed axis gives.
+    let backwards = left_strides.iter().chain(&right_strides).any(|&s| s <= 0);
+    if backwards || !left_strides.contains(&1) || !right_strides.contains(&1) {
         return None;
     }
     let base = |at: &Idx| {
@@ -196,6 +198,17 @@ mod tests {
         assert_eq!((mm.m.size, mm.n.size, mm.k.size), (64, 48, 96));
         assert_eq!((mm.left.strides, mm.right.strides), ([96, 1], [48, 1]));
         assert_eq!((sizes(&mm.batch), sizes(&mm.outer_k)), (1, 1));
+    }
+
+    #[test]
+    fn reversed_rows_are_refused() {
+        // A negative step, as an ONNX Slice gives. Apple does not say that the matrix units take one.
+        let mut g = Graph::new();
+        let a = g.buffer(&[64, 96], DType::F32).unwrap();
+        let b = g.buffer(&[96, 48], DType::F32).unwrap();
+        let a = g.stride(a, &[-1, 1]).unwrap();
+        let y = matmul(&mut g, a, b).unwrap();
+        assert_eq!(find_matmul(&reduce_nest(&g, y), &RULES), None);
     }
 
     #[test]

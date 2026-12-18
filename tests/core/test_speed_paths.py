@@ -377,3 +377,30 @@ def test_reuse_keeps_training_identical(device):
         return json.loads(done.stdout.strip().splitlines()[-1])["losses"]
 
     assert losses() == losses(TENSOROPS_REUSE="0")
+
+
+@needs_metal
+@pytest.mark.parametrize("steps", [(-1, 1), (1, -1)], ids=["rows backwards", "columns backwards"])
+def test_matmul_of_a_reversed_matrix(steps):
+    """A negative step, as an ONNX Slice gives, must not reach the matrix units with a negative stride."""
+    x, w = spread_array(64, 96), spread_array(96, 48, seed=1)
+    got = run(lambda g, x, w: matmul(g, g.op("Stride", [x], list(steps)), w), x, w, device="metal")
+    want = x[:: steps[0], :: steps[1]].astype(np.float64) @ w
+    np.testing.assert_allclose(got, want, rtol=1e-4, atol=1e-4)
+
+
+@needs_metal
+def test_matmul_over_overlapping_rows():
+    """Row i of the left matrix starts one number after row i - 1, so rows overlap in memory."""
+    data, w = spread_array(64 + 96), spread_array(96, 48, seed=1)
+
+    def build(g, data, w):
+        # Rows of 96 starting at 0, 1, 2...: repeat the data, then cut rows 1 longer than the data.
+        copies = g.op("Expand", [g.op("Reshape", [data], [1, 160])], [64, 160])
+        flat = g.op("Reshape", [copies], [64 * 160])
+        rows = g.op("Reshape", [g.op("Shrink", [flat], [(0, 64 * 161 - 161)])], [63, 161])
+        rows = g.op("Shrink", [rows], [(0, 63), (0, 96)])
+        return matmul(g, rows, w)
+
+    want = np.stack([data[i : i + 96] for i in range(63)]).astype(np.float64) @ w
+    np.testing.assert_allclose(run(build, data, w, device="metal"), want, rtol=1e-4, atol=1e-4)
