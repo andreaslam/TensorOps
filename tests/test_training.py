@@ -67,7 +67,8 @@ def test_first_ten_losses_match_pytorch(monkeypatch, device):
     assert len(compiled) == 10
     assert compiled[0] == compiled[-1], "a step after the first compiled something"
     assert len(kernels) == 10, "a step is one program"
-    assert max(kernels) <= 57
+    # The GPU cuts five long sums in two, which adds kernels without slowing the step.
+    assert max(kernels) <= (62 if device == "metal" else 57)
 
 
 def test_smoke_matches_the_pytorch_example():

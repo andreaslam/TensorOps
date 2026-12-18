@@ -10,6 +10,7 @@ use crate::interp::{bound, HostTensor, RunResult};
 use crate::lower::{lower, LoopNest};
 use crate::schedule::{schedule, Schedule};
 use crate::simplify::simplify;
+use crate::split::split_reduces;
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -22,13 +23,19 @@ pub struct Options {
     /// 1 prints the time and speed of each kernel. 2 also prints how its loops were split, and 3 the
     /// generated source.
     pub debug: u8,
+    /// Lets the device split long reductions in two, if it wants to.
+    pub split: bool,
 }
 
 impl Options {
-    /// Reads `TENSOROPS_FUSE` (0 switches fusion off) and `TENSOROPS_DEBUG`.
+    /// Reads `TENSOROPS_FUSE` and `TENSOROPS_SPLIT` (0 switches each off) and `TENSOROPS_DEBUG`.
     pub fn from_env() -> Options {
         let number = |name| std::env::var(name).ok().and_then(|v| v.parse::<u8>().ok());
-        Options { fuse: number("TENSOROPS_FUSE") != Some(0), debug: number("TENSOROPS_DEBUG").unwrap_or(0) }
+        Options {
+            fuse: number("TENSOROPS_FUSE") != Some(0),
+            debug: number("TENSOROPS_DEBUG").unwrap_or(0),
+            split: number("TENSOROPS_SPLIT") != Some(0),
+        }
     }
 }
 
@@ -134,7 +141,10 @@ impl<D: Device> Program<D> {
         };
         let assigned: Vec<Option<u32>> = targets.iter().map(assigned).collect();
         wanted.extend(targets);
-        let wanted = simplify(g, &wanted)?;
+        let mut wanted = simplify(g, &wanted)?;
+        if let Some(rules) = dev.split_rules().filter(|_| opts.split) {
+            wanted = split_reduces(g, &wanted, &rules)?;
+        }
         let Schedule { kernels, outputs, assigns } = schedule(g, &wanted, opts.fuse)?;
 
         // One slot for each buffer that is read, then one for each kernel's output.
@@ -309,7 +319,7 @@ mod tests {
         let x = g.buffer(&[2], DType::F32).unwrap();
         let y = g.binary(BinaryOp::Add, x, x).unwrap();
         let dev = Broken::default();
-        let p = Program::compile(&dev, &mut g, &[y], &Options { fuse: true, debug: 0 }).unwrap();
+        let p = Program::compile(&dev, &mut g, &[y], &Options { fuse: true, debug: 0, split: true }).unwrap();
         let inputs = HashMap::from([(0, HostTensor::f32s(&[2], &[1.0, 2.0]))]);
         assert_eq!(p.run(&dev, &inputs), Err(Error::Runtime("broken".into())));
         assert_eq!(dev.live.load(Ordering::Relaxed), 0);

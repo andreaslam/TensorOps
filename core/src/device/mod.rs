@@ -10,6 +10,7 @@ pub mod metal;
 use crate::codegen::printer::{BAD_INDEX, DIVIDED_BY_ZERO};
 use crate::error::{Error, Result};
 use crate::lower::LoopNest;
+use crate::split::SplitRules;
 
 /// A handle to a piece of device memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -30,6 +31,10 @@ pub trait Device {
     /// order.
     fn optimise(&self, nest: LoopNest) -> Vec<LoopNest> {
         vec![nest]
+    }
+    /// When to split a long reduce in two, or `None` for never.
+    fn split_rules(&self) -> Option<SplitRules> {
+        None
     }
     /// How a nest will run, for people to read.
     fn describe(&self, _nest: &LoopNest) -> String {

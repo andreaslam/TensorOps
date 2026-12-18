@@ -4,6 +4,7 @@ import os
 import re
 import sys
 import textwrap
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -179,3 +180,57 @@ def test_metal_debug_output():
     text = in_new_process(code, TENSOROPS_DEBUG="2", errors=True)
     assert "k0: threads 100x300x1, team 1" in text
     assert re.search(r"k0: .* ms, [\d.]+ GFLOP/s", text)
+
+
+GATHERED_SUM = """
+rng = np.random.default_rng(0)
+data = rng.random(1000, dtype=np.float32)
+index = rng.integers(0, 1000, 10_000_000).astype(np.int32)
+def total(g, d, i):
+    return g.op("ReduceSum", [g.op("Gather", [d, i], 0)], [0])
+print(run(total, data, index, device="metal")[0], data[index].astype(np.float64).sum())
+"""
+
+
+@needs_metal
+def test_a_long_gathered_sum_uses_the_whole_gpu():
+    # A sum that reads through Gather cannot use a team, so it used to run on one GPU thread: 10 million
+    # values took 1.2 s. Only the kernels are timed, because copying the input in takes longer.
+    printed = in_new_process(GATHERED_SUM, errors=True, TENSOROPS_DEBUG="1")
+    times = [float(t) for t in re.findall(r", ([0-9.]+) ms,", printed)]
+    assert times and max(times) < 20, printed
+    got, want = map(float, in_new_process(GATHERED_SUM).split())
+    assert got == pytest.approx(want, rel=1e-4)
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_split_keeps_integers_and_max_exact(device):
+    whole = np.arange(1, 2 * 65536 + 1, dtype=np.int32).reshape(2, 65536) % 1000
+    got = run(lambda g, x: g.op("ReduceSum", [x], [1]), whole, device=device)
+    np.testing.assert_array_equal(got, whole.sum(1, keepdims=True))
+
+    x = np.random.default_rng(1).random((3, 65536), dtype=np.float32)
+    x[0, 12345] = np.nan
+    x[2] = -np.inf
+    got = run(lambda g, x: g.op("ReduceMax", [x], [1]), x, device=device)
+    np.testing.assert_array_equal(got, x.max(1, keepdims=True))
+
+
+SPLIT_CHECK = """
+x = np.random.default_rng(2).random((64, 32, 26, 26), dtype=np.float32)
+dy = np.random.default_rng(3).random((64, 64, 24, 24), dtype=np.float32)
+def weight_gradient(g, x, dy):
+    # One window position of a convolution's weight gradient: sum over images and positions.
+    x = g.op("Shrink", [x], [(0, 64), (0, 32), (0, 24), (0, 24)])
+    x = g.op("Expand", [g.op("Reshape", [x], [64, 1, 32, 24, 24])], [64, 64, 32, 24, 24])
+    dy = g.op("Expand", [g.op("Reshape", [dy], [64, 64, 1, 24, 24])], [64, 64, 32, 24, 24])
+    return g.op("ReduceSum", [g.op("Mul", [x, dy])], [0, 3, 4])
+print(run(weight_gradient, x, dy, device="metal").ravel()[:50].tolist())
+"""
+
+
+@needs_metal
+def test_split_matches_unsplit():
+    split = np.array(eval(in_new_process(SPLIT_CHECK)))
+    whole = np.array(eval(in_new_process(SPLIT_CHECK, TENSOROPS_SPLIT="0")))
+    np.testing.assert_allclose(split, whole, rtol=1e-4)

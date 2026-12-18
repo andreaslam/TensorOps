@@ -7,6 +7,7 @@ use crate::codegen::metal::{grid, metal_source, ERROR_SLOT};
 use crate::device::{kernel_error, BufferId, Device};
 use crate::error::{Error, Result};
 use crate::lower::LoopNest;
+use crate::split::SplitRules;
 use crate::team::{team_up, TeamRules};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
@@ -30,6 +31,10 @@ const GROUP_HEIGHT: usize = 8;
 
 /// One team keeps a large part of the GPU busy, and 2,048 outputs do so without teams.
 const TEAMS: TeamRules = TeamRules { size: 256, max_outputs: 2048, min_steps: 256, exact: false };
+/// Only a reduce with very few outputs leaves the GPU idle. With 8,192 outputs a split already made an MNIST
+/// layer 10 times slower, because the pieces are read far apart. Teams cover most short cases; splitting
+/// matters most where a team cannot be used, such as a sum that reads through Gather.
+const SPLITS: SplitRules = SplitRules { max_outputs: 2048, min_steps: 4096, pieces: 32 };
 
 struct Memory {
     buffer: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -227,6 +232,10 @@ impl Device for MetalDevice {
         Ok(())
     }
 
+    fn split_rules(&self) -> Option<SplitRules> {
+        (!self.exact).then_some(SPLITS)
+    }
+
     fn optimise(&self, nest: LoopNest) -> Vec<LoopNest> {
         vec![team_up(nest, &TeamRules { exact: self.exact, ..TEAMS })]
     }
@@ -351,7 +360,7 @@ mod tests {
         let inputs: HashMap<u32, HostTensor> = (0..).zip(inputs).collect();
         let want = eval(&g, &[y], &inputs).unwrap().outputs.remove(0);
         for fuse in [true, false] {
-            let p = Program::compile(&d, &mut g.clone(), &[y], &Options { fuse, debug: 0 }).unwrap();
+            let p = Program::compile(&d, &mut g.clone(), &[y], &Options { fuse, debug: 0, split: true }).unwrap();
             let got = p.run(&d, &inputs).unwrap().outputs.remove(0);
             for (a, b) in got.data.iter().zip(&want.data) {
                 let (Scalar::F32(a), Scalar::F32(b)) = (a, b) else { panic!() };
@@ -412,7 +421,7 @@ mod tests {
         let data: Vec<_> = (0..29).map(|i| HostTensor::f32s(&[3], &[i as f32; 3])).collect();
         assert_eq!(run(&gpu(), &g, &[sum], &data).unwrap(), [HostTensor::f32s(&[3], &[406.0; 3])]);
         let d = gpu();
-        let p = Program::compile(&d, &mut g, &[sum], &Options { fuse: true, debug: 0 }).unwrap();
+        let p = Program::compile(&d, &mut g, &[sum], &Options { fuse: true, debug: 0, split: true }).unwrap();
         assert!(p.source().contains("buffer(29)") && p.kernel_count() == 1);
     }
 
@@ -456,7 +465,7 @@ mod tests {
             (1, HostTensor { dtype: DType::I32, shape: vec![3, N / 3], data: whole }),
         ]);
         let want = eval(&g, &targets, &inputs).unwrap();
-        let p = Program::compile(&d, &mut g, &targets, &Options { fuse: true, debug: 0 }).unwrap();
+        let p = Program::compile(&d, &mut g, &targets, &Options { fuse: true, debug: 0, split: true }).unwrap();
         assert_eq!(p.source().matches("threadgroup_barrier(").count(), 5, "{}", p.source());
         assert_eq!(p.run(&d, &inputs).unwrap(), want);
     }
@@ -501,7 +510,7 @@ mod tests {
                 g.expand(one, &[size]).unwrap()
             });
             let y = g.binary(BinaryOp::Xor, a, b).unwrap();
-            let r = Program::compile(&d, &mut g, &[y], &Options { fuse: true, debug: 0 }).map(|_| ());
+            let r = Program::compile(&d, &mut g, &[y], &Options { fuse: true, debug: 0, split: true }).map(|_| ());
             match r {
                 Ok(()) => assert!(fits, "{size}"),
                 Err(e) => assert!(!fits && e.to_string().contains("4294967296"), "{size}: {e}"),
