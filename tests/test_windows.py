@@ -1,5 +1,7 @@
 """Convolution and pooling, compared with PyTorch."""
 
+import re
+
 import numpy as np
 import pytest
 
@@ -7,6 +9,8 @@ from tensorops import lazy
 from tensorops.device import default
 from tensorops.lazy import ShapeError
 from tensorops.tensor import AveragePool, Conv, MaxPool, Tensor
+
+from gpu import needs_metal
 
 torch = pytest.importorskip("torch")
 F = torch.nn.functional
@@ -146,3 +150,61 @@ def test_pool_padding_above_half_the_window_raises(pool):
 def test_settings_must_be_whole_numbers(stride):
     with pytest.raises(ValueError, match="Conv: stride"):
         Conv(Tensor(normal(1, 1, 8, 8)), Tensor(normal(1, 1, 3, 3)), stride=stride)
+
+
+@needs_metal
+def test_convolution_matmuls_use_the_matrix_units(monkeypatch):
+    """The output and both gradients of a convolution are matrix products, so the GPU runs each on its
+    matrix units."""
+    kernels, real = [], lazy.run_graph
+
+    def record(g, targets, arrays, device):
+        source = g.source(targets, device="metal")
+        kernels.extend(k for k in source.split("kernel void ")[1:] if "matmul2d<" in k)
+        return real(g, targets, arrays, device)
+
+    monkeypatch.setattr(lazy, "run_graph", record)
+    # conv2 of the MNIST network.
+    x = Tensor(normal(8, 32, 26, 26), device="metal")
+    w = Tensor(normal(64, 32, 3, 3, seed=1), device="metal")
+    y = Conv(x, w)
+    (y * y).sum().backward()
+    x.grads.compute()
+    w.grads.compute()
+    # One for the output, one for the gradient of the weights, and one for that of the windows.
+    assert len(kernels) >= 3, f"{len(kernels)} kernels use the matrix units"
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("metal", marks=needs_metal)])
+def test_only_the_gpu_stores_the_windows(monkeypatch, device):
+    """A stored window matrix lets the GPU use its matrix units, but made a CPU step 5 times slower."""
+    kernels, real = [], lazy.run_graph
+
+    def record(g, targets, arrays, device):
+        kernels.extend(set(re.findall(r"\b(k\d+)\(", g.source(targets, device=device))))
+        return real(g, targets, arrays, device)
+
+    monkeypatch.setattr(lazy, "run_graph", record)
+    x, w = Tensor(normal(2, 4, 10, 10), device=device), Tensor(normal(8, 4, 3, 3), device=device)
+    Conv(x, w).compute()
+    # The weights in their new order, the windows if they are stored, and the product.
+    assert len(kernels) == (3 if device == "metal" else 2)
+
+
+@needs_metal
+@pytest.mark.parametrize(
+    "channels,size,groups", [(32, 1, 1), (32, 3, 32)], ids=["one pixel", "one channel in each group"]
+)
+def test_the_gpu_copies_no_windows_that_give_no_matmul(monkeypatch, channels, size, groups):
+    """A window of one pixel is the image itself, and a sum over 9 numbers is too short for the matrix units."""
+    kernels, real = [], lazy.run_graph
+
+    def record(g, targets, arrays, device):
+        kernels.extend(set(re.findall(r"\b(k\d+)\(", g.source(targets, device=device))))
+        return real(g, targets, arrays, device)
+
+    monkeypatch.setattr(lazy, "run_graph", record)
+    x = Tensor(normal(2, channels, 10, 10), device="metal")
+    w = Tensor(normal(channels, channels // groups, size, size), device="metal")
+    Conv(x, w, groups=groups).compute()
+    assert len(kernels) == 2

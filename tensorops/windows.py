@@ -102,8 +102,19 @@ def convolve_ordered(x: Node, weights: Node, bias: Node | None, stride, pads, di
     places = tuple(rest[:n])
     # Both get the shape (batch, groups, *places, out, in, *window).
     everything = (batch, groups, *places, out, into, *window)
-    seen = apply("Reshape", seen, arg=(batch, groups, into, *places, 1, *window))
-    seen = apply("Permute", seen, arg=(0, 1, *range(3, n + 4), 2, *range(n + 4, 2 * n + 4)))
+    if x.device == "metal" and _matrix_pays(into, window, stride):
+        # On the GPU, what the windows see is stored as one matrix for each group, with a row for each
+        # image and place and a column for each channel and pixel of the window. Then the output and both
+        # gradients are plain matrix products, which run on its matrix units. Read through the windows,
+        # the rows cannot be walked with one step. On the CPU, the copy made a step 5 times slower.
+        seen = apply("Reshape", seen, arg=(batch, groups, into, *places, *window))
+        seen = apply("Permute", seen, arg=(1, 0, *range(3, n + 3), 2, *range(n + 3, 2 * n + 3)))
+        seen = in_memory(seen)
+        seen = apply("Reshape", seen, arg=(groups, batch, *places, 1, into, *window))
+        seen = apply("Permute", seen, arg=(1, 0, *range(2, 2 * n + 4)))
+    else:
+        seen = apply("Reshape", seen, arg=(batch, groups, into, *places, 1, *window))
+        seen = apply("Permute", seen, arg=(0, 1, *range(3, n + 4), 2, *range(n + 4, 2 * n + 4)))
     weights = apply("Permute", weights, arg=(0, n + 2, *range(1, n + 2)))
     weights = apply("Reshape", weights, arg=(1, groups, *(1,) * n, out, into, *window))
     products = apply("Mul", *(apply("Expand", v, arg=everything) for v in (seen, weights)))
@@ -115,6 +126,13 @@ def convolve_ordered(x: Node, weights: Node, bias: Node | None, stride, pads, di
         return total
     bias = apply("Reshape", bias, arg=(1, groups * out, *(1,) * n))
     return apply("Add", total, apply("Expand", bias, arg=total.shape))
+
+
+def _matrix_pays(into, window, stride) -> bool:
+    """Whether storing the windows as a matrix lets the GPU use its matrix units. The sum must have at
+    least 32 numbers, the least that the GPU gives them (`MATMULS` in the core). A window of one pixel,
+    side by side, is the image itself, which can already be read as a matrix."""
+    return into * math.prod(window) >= 32 and (math.prod(window) > 1 or any(s > 1 for s in stride))
 
 
 def check_pool(window, dilation, pads) -> None:
