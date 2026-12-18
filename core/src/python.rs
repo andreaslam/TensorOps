@@ -476,6 +476,12 @@ impl PyGraph {
         Ok(guard(|| on_device!(device, D => Ok(self.compile::<D>(&targets, fuse)?.kernel_count())))?)
     }
 
+    /// How many bytes of device memory a run that computes the targets takes, inputs and results included.
+    #[pyo3(signature = (targets, fuse = true, device = "cpu"))]
+    fn memory_bytes(&mut self, targets: Vec<i64>, fuse: bool, device: &str) -> PyResult<usize> {
+        Ok(guard(|| on_device!(device, D => Ok(self.compile::<D>(&targets, fuse)?.memory_bytes())))?)
+    }
+
     /// The C or Metal code that computes the targets.
     #[pyo3(signature = (targets, fuse = true, device = "cpu"))]
     fn source(&mut self, targets: Vec<i64>, fuse: bool, device: &str) -> PyResult<String> {

@@ -1,7 +1,9 @@
 """Everything that exists only for speed must still give the right answers."""
 
+import json
 import os
 import re
+import subprocess
 import sys
 import textwrap
 import time
@@ -10,7 +12,19 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from helpers import ARRAY_DEVICES, DEVICES, full, in_new_process, layer, needs_metal, run, run_many
+from helpers import (
+    ARRAY_DEVICES,
+    DEVICES,
+    full,
+    in_new_process,
+    layer,
+    matmul,
+    needs_metal,
+    run,
+    run_many,
+    skip_without_gpu,
+)
+from tensorops.tensorops_core import Graph
 
 sys.path.insert(0, str(Path(__file__).parents[2] / "benchmarks"))
 import mnist_step  # noqa: E402
@@ -326,3 +340,40 @@ def test_matmul_whose_sum_is_cut_in_pieces():
 
     want = np.einsum("bpc,bop->co", x.astype(np.float64), dy)
     np.testing.assert_allclose(run(gradient, x, dy, device="metal"), want, rtol=1e-4, atol=1e-4)
+
+
+def eight_layers(g, x, *weights):
+    for w in weights:
+        y = matmul(g, x, w)
+        x = g.op("Where", [g.op("Lt", [full(g, 0.0, "f32", [256, 256]), y]), y, full(g, 0.0, "f32", [256, 256])])
+    return x
+
+
+@pytest.mark.parametrize("device", skip_without_gpu(["cpu", "metal"]))
+def test_reuse_needs_less_memory(monkeypatch, device):
+    arrays = [spread_array(256, 256, seed=i) * 0.1 for i in range(9)]
+    g = Graph()
+    nodes = [g.buffer([256, 256], "f32") for _ in arrays]
+    y = eight_layers(g, *nodes)
+    shared = g.memory_bytes([y], device=device)
+    monkeypatch.setenv("TENSOROPS_REUSE", "0")
+    alone = g.memory_bytes([y], device=device)
+    # 9 inputs and the result each keep their memory. The 7 layers in between take turns in 2.
+    assert shared <= alone - 5 * 256 * 256 * 4, (shared, alone)
+    without = run(eight_layers, *arrays, device=device)
+    monkeypatch.delenv("TENSOROPS_REUSE")
+    np.testing.assert_array_equal(run(eight_layers, *arrays, device=device), without)
+
+
+@pytest.mark.parametrize("device", skip_without_gpu(["cpu", "metal"]))
+def test_reuse_keeps_training_identical(device):
+    """15 steps of the MNIST network, whose losses must not change in the last bit."""
+    example = Path(__file__).parents[2] / "examples" / "tensorops" / "mnist_cnn.py"
+    command = [sys.executable, str(example), "--smoke", "--device", device]
+
+    def losses(**env):
+        done = subprocess.run(command, env={**os.environ, **env}, capture_output=True, text=True, timeout=300)
+        assert done.returncode == 0, done.stderr
+        return json.loads(done.stdout.strip().splitlines()[-1])["losses"]
+
+    assert losses() == losses(TENSOROPS_REUSE="0")

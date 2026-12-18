@@ -407,7 +407,7 @@ mod tests {
             (2, HostTensor::f32s(&[48], &spread(48, 0.1))),
         ]);
         let want = eval(&g, &[y], &inputs).unwrap().outputs.remove(0);
-        let options = Options { fuse: true, debug: 0, split: true };
+        let options = Options { fuse: true, debug: 0, split: true, reuse: true };
         let p = Program::compile(&d, &mut g, &[y], &options).unwrap();
         assert!(p.source().contains("matmul2d"), "{}", p.source());
         let got = p.run(&d, &inputs).unwrap().outputs.remove(0);
@@ -425,7 +425,7 @@ mod tests {
         let inputs: HashMap<u32, HostTensor> = (0..).zip(inputs).collect();
         let want = eval(&g, &[y], &inputs).unwrap().outputs.remove(0);
         for fuse in [true, false] {
-            let p = Program::compile(&d, &mut g.clone(), &[y], &Options { fuse, debug: 0, split: true }).unwrap();
+            let p = Program::compile(&d, &mut g.clone(), &[y], &Options { fuse, debug: 0, split: true, reuse: true }).unwrap();
             let got = p.run(&d, &inputs).unwrap().outputs.remove(0);
             for (a, b) in got.data.iter().zip(&want.data) {
                 let (Scalar::F32(a), Scalar::F32(b)) = (a, b) else { panic!() };
@@ -486,7 +486,7 @@ mod tests {
         let data: Vec<_> = (0..29).map(|i| HostTensor::f32s(&[3], &[i as f32; 3])).collect();
         assert_eq!(run(&gpu(), &g, &[sum], &data).unwrap(), [HostTensor::f32s(&[3], &[406.0; 3])]);
         let d = gpu();
-        let p = Program::compile(&d, &mut g, &[sum], &Options { fuse: true, debug: 0, split: true }).unwrap();
+        let p = Program::compile(&d, &mut g, &[sum], &Options { fuse: true, debug: 0, split: true, reuse: true }).unwrap();
         assert!(p.source().contains("buffer(29)") && p.kernel_count() == 1);
     }
 
@@ -530,7 +530,7 @@ mod tests {
             (1, HostTensor { dtype: DType::I32, shape: vec![3, N / 3], data: whole }),
         ]);
         let want = eval(&g, &targets, &inputs).unwrap();
-        let p = Program::compile(&d, &mut g, &targets, &Options { fuse: true, debug: 0, split: true }).unwrap();
+        let p = Program::compile(&d, &mut g, &targets, &Options { fuse: true, debug: 0, split: true, reuse: true }).unwrap();
         assert_eq!(p.source().matches("threadgroup_barrier(").count(), 5, "{}", p.source());
         assert_eq!(p.run(&d, &inputs).unwrap(), want);
     }
@@ -575,7 +575,7 @@ mod tests {
                 g.expand(one, &[size]).unwrap()
             });
             let y = g.binary(BinaryOp::Xor, a, b).unwrap();
-            let r = Program::compile(&d, &mut g, &[y], &Options { fuse: true, debug: 0, split: true }).map(|_| ());
+            let r = Program::compile(&d, &mut g, &[y], &Options { fuse: true, debug: 0, split: true, reuse: true }).map(|_| ());
             match r {
                 Ok(()) => assert!(fits, "{size}"),
                 Err(e) => assert!(!fits && e.to_string().contains("4294967296"), "{size}: {e}"),

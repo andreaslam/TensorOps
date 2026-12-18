@@ -84,7 +84,7 @@ where
     let mut problems = vec![];
     for fuse in [true, false] {
         let mut copy = g.clone();
-        let program = match Program::compile(dev, &mut copy, &targets, &Options { fuse, debug: 0, split: true }) {
+        let program = match Program::compile(dev, &mut copy, &targets, &Options { fuse, debug: 0, split: true, reuse: true }) {
             Ok(program) => program,
             Err(e) => {
                 problems.push(format!("fuse={fuse}: does not compile: {e}"));

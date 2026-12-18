@@ -233,22 +233,24 @@ impl<D: Device> Engine<D> {
         // Whatever this run does not need again is freed at the end, so that memory from a program that
         // never comes back is not kept forever.
         let mut old = std::mem::take(spare);
-        let (mut scratch, mut ids) = (vec![], vec![]);
-        for slot in &program.slots {
-            let memory = match slot.input {
-                Some(_) => None,
-                None => Some(match old.get_mut(&slot.bytes()).and_then(Vec::pop) {
-                    Some(memory) => memory,
-                    None => Memory::new(&self.device, slot.bytes())?,
-                }),
-            };
-            ids.push(match (&memory, slot.input) {
-                (Some(memory), _) => memory.id,
-                (None, input) => {
-                    held[&Arc::as_ptr(&inputs[&input.expect("other slots have memory")].memory)].id
+        // One memory for each buffer of the program, apart from those holding the caller's arrays. Inputs,
+        // results and assigns have a buffer of their own.
+        let mut scratch: Vec<Option<Memory<D>>> = (0..program.buffer_bytes.len()).map(|_| None).collect();
+        let mut ids = vec![];
+        for (slot, &b) in program.slots.iter().zip(&program.buffers) {
+            ids.push(match slot.input {
+                Some(input) => held[&Arc::as_ptr(&inputs[&input].memory)].id,
+                None => {
+                    if scratch[b].is_none() {
+                        let bytes = program.buffer_bytes[b];
+                        scratch[b] = Some(match old.get_mut(&bytes).and_then(Vec::pop) {
+                            Some(memory) => memory,
+                            None => Memory::new(&self.device, bytes)?,
+                        });
+                    }
+                    scratch[b].as_ref().expect("made just now").id
                 }
             });
-            scratch.push(memory);
         }
         program.execute(&self.device, &ids)?;
 
@@ -256,9 +258,10 @@ impl<D: Device> Engine<D> {
         let new_targets = program.outputs.iter().filter(|t| t.assigned.is_none()).map(|t| t.slot);
         let mut wanted = vec![0; scratch.len()];
         for slot in program.assigns.iter().map(|(_, slot)| *slot).chain(new_targets) {
-            wanted[slot] += 1;
+            wanted[program.buffers[slot]] += 1;
         }
         let mut take = |slot: usize| {
+            let slot = program.buffers[slot];
             wanted[slot] -= 1;
             let memory = &mut scratch[slot];
             if wanted[slot] > 0 {
