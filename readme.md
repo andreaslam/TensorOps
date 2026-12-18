@@ -14,8 +14,8 @@ does not call a library for the maths. It writes down what you asked for, joins 
 together, writes C or Metal code for them, compiles it, and runs it on every CPU core or on the GPU.
 
 A whole MNIST training step (the network, the loss, the gradients and the AdamW update) becomes one
-program of 57 loops. It takes about 3.4 ms on the GPU of a Mac and 4.3 ms on its CPU. The same compiler
-runs a pretrained ResNet-50 in 26 ms per image.
+program of 57 loops. It takes about 2.8 ms on the GPU of a Mac and 4.3 ms on its CPU. The same compiler
+runs a pretrained ResNet-50 in 20 ms per image on the GPU and 27 ms on the CPU.
 
 ## Quick start
 
@@ -74,19 +74,21 @@ flowchart TD
     B --> C["Graph of primitives: Add, Mul, ReduceSum, Reshape...<br/><i>core/src/graph.rs</i>"]
     C --> D["Gradients, as more primitives<br/><i>core/src/autograd.rs</i>"]
     D --> E["Simplify: remove work that changes nothing<br/><i>core/src/simplify.rs</i>"]
-    E --> F["Fusion: decide which steps share a loop<br/><i>core/src/schedule.rs</i>"]
+    E --> S["GPU only: cut long sums with few results in two<br/><i>core/src/split.rs</i>"]
+    S --> F["Fusion: decide which steps share a loop<br/><i>core/src/schedule.rs</i>"]
     F --> G["Loops<br/><i>core/src/lower.rs</i>"]
     G --> H["CPU: split into blocks that fit the registers<br/><i>core/src/tile.rs</i>"]
     H --> I["C, compiled by clang, run on all cores<br/><i>core/src/codegen/c.rs, device/cpu.rs</i>"]
-    G --> J["GPU: share long sums between threads<br/><i>core/src/team.rs</i>"]
+    G --> J["GPU: run matrix products on the matrix units, share long sums between threads<br/><i>core/src/matmul.rs, core/src/team.rs</i>"]
     J --> K["Metal, compiled by macOS, one thread per output<br/><i>core/src/codegen/metal.rs, device/metal.rs</i>"]
 ```
 
 There are only a few dozen primitives. A matmul is not one of them: it is `Reshape`, `Expand`, `Mul` and
 `ReduceSum`. Convolution, pooling, softmax, dropout and AdamW are built the same way, so the compiler
 has one small set of things to get right, and a new device only has to run loops. The Metal backend knows
-nothing about matmuls or softmax. Adding it changed no operator and no gradient, and adding convolutions later changed
-nothing in the compiler.
+nothing about operators. Adding it changed no operator and no gradient, and adding convolutions later changed
+nothing in the compiler. It does use the GPU's matrix units, but it finds matrix products by the shape of
+their loops, wherever they come from: a layer, a gradient or a convolution.
 
 ### Fusion
 
@@ -199,8 +201,8 @@ relative to the largest value.
 | | TensorOps, CPU | TensorOps, GPU | ONNX Runtime, CPU | Difference |
 |---|---|---|---|---|
 | `mnist-12` (26 KB) | 0.5 ms | 1.1 ms | 0.04 ms | 7e-07 |
-| `mobilenetv2-12` (14 MB) | 10.5 ms | 12.0 ms | 1.8 ms | 1e-06 |
-| `resnet50-v1-12` (103 MB) | 25.6 ms | 26.0 ms | 9.5 ms | 1e-06 |
+| `mobilenetv2-12` (14 MB) | 10.3 ms | 11.6 ms | 1.8 ms | 1e-06 |
+| `resnet50-v1-12` (103 MB) | 26.7 ms | 19.9 ms | 9.5 ms | 1e-06 |
 
 On the 10,000 test images of MNIST, `mnist-12` gives the same answers here as in ONNX Runtime. The first
 image takes longer, because the programs have to be compiled: 4 to 5 s for ResNet-50 on the CPU, once.
@@ -219,20 +221,20 @@ of 1024, AdamW. Measured on an Apple M5 Pro in December 2026, against PyTorch 2.
 
 | | One training step | Test accuracy after 100 epochs |
 |---|---|---|
-| **TensorOps, GPU** | **3.4 ms** | **88.65%** |
+| **TensorOps, GPU** | **2.8 ms** | **88.65%** |
 | **TensorOps, CPU** | **4.3 ms** | **88.67%** |
 | PyTorch, GPU | 1.6 ms | not measured |
 | PyTorch, CPU | 2.0 ms | 88.65% |
 | TensorOps 1.0, OpenCL | about 510 ms | did not train |
 | TensorOps 1.0, MLX | about 650 ms | did not train |
 
-- Step times are medians, from setting the batch to reading the loss. On the GPU, they vary between 3.4 and
-  3.8 ms from run to run.
+- Step times are medians, from setting the batch to reading the loss. On the GPU, 1.1 ms of the 2.8 is
+  Python building the step; the compiled program takes 1.65 ms.
 - Accuracy is the mean of three seeds. Both libraries had the same starting weights and the same batches.
 - The first step also builds the program. The first time ever, that takes about 0.6 s on the CPU and 0.14 s
   on the GPU. Once the compiled program is on disk, it takes about 30 ms and 17 ms.
-- PyTorch is still about twice as fast. It uses Apple's own libraries to multiply matrices. TensorOps does
-  not use the GPU's special instructions for that yet.
+- PyTorch is still faster. It uses Apple's own libraries to multiply matrices. TensorOps uses the GPU's
+  matrix units since stage 6, but builds each step again in Python, as a Tensor library does.
 
 ```bash
 python examples/tensorops/mnist.py                 # 100 epochs; downloads MNIST the first time
@@ -250,19 +252,78 @@ for 14 epochs with Adadelta. Both libraries had the same starting weights and th
 
 | | One training step | Test accuracy after 14 epochs |
 |---|---|---|
-| **TensorOps, GPU** | **18 ms** | **99.10%** (99.15, 99.11, 99.04) |
-| **TensorOps, CPU** | **40 ms** | **99.23%** (one seed) |
+| **TensorOps, GPU** | **9.0 ms** | **99.10%** (99.15, 99.11, 99.04) |
+| **TensorOps, CPU** | **34 ms** | **99.23%** (one seed) |
 | PyTorch, GPU | 3.2 ms | 99.17% (99.18, 99.16, 99.18) |
 | PyTorch, CPU | 19 ms | not measured |
 
-The accuracy is as good, but the step is 2 to 6 times slower than PyTorch's. The largest part is the
-gradients of the convolutions, which still run as the compiler finds them. That comes next.
+The accuracy is as good, but the step is still 2 to 3 times slower than PyTorch's. The accuracies were
+measured before stage 6, which changed how sums are added up but not what they add up to.
 
 ```bash
 python examples/tensorops/mnist_cnn.py             # about 4 minutes on the GPU
 python examples/pytorch/mnist_cnn.py
 python benchmarks/conv.py                          # single convolutions, against PyTorch
 ```
+
+## How it got faster
+
+Stage 6 added five changes. [`benchmarks/speedups.py`](benchmarks/speedups.py) measures each one in a fresh
+process, first with everything off, then with one switch on at a time, then with all of them on, and checks
+every result against the first to 1e-4. Times are medians on an Apple M5 Pro.
+
+| | All off | Split only | Matrix units only | Reuse only | All on | All on, without the window matrix |
+|---|---|---|---|---|---|---|
+| CNN step, GPU | 18.3 ms | 18.2 ms | 9.2 ms | 18.5 ms | **9.0 ms** | 10.9 ms |
+| CNN step, CPU | 31.9 ms | 34.0 ms | 34.5 ms | 34.2 ms | **34.4 ms** | 33.7 ms |
+| MLP step, GPU | 2.13 ms | 2.12 ms | 1.08 ms | 2.12 ms | **1.07 ms** | 1.06 ms |
+| ResNet-50, GPU | 31.7 ms | 31.7 ms | 19.8 ms | 30.7 ms | **19.9 ms** | 21.9 ms |
+| ResNet-50, CPU | 27.2 ms | 27.7 ms | 27.3 ms | 26.5 ms | **26.7 ms** | 26.6 ms |
+| MobileNetV2, GPU | 12.6 ms | 12.6 ms | 12.3 ms | 11.1 ms | **11.6 ms** | 10.9 ms |
+| MobileNetV2, CPU | 10.7 ms | 10.7 ms | 10.4 ms | 10.6 ms | **10.3 ms** | 10.4 ms |
+| CNN step, GPU memory | 203 MB | 204 MB | 203 MB | 163 MB | **163 MB** | 123 MB |
+| ResNet-50, GPU memory | 220 MB | 220 MB | 220 MB | 197 MB | **197 MB** | 138 MB |
+
+- The MLP step here is the compiled program alone (`benchmarks/mnist_step.py`), without the Python that
+  builds it. The models are one image at a time.
+- On the CPU, only sharing memory applies, and it does not change the speed. So the CPU rows show how much
+  times vary from run to run: about 10%. The first CNN CPU number read 45 ms in that run, and 31 to 32 ms
+  in three more. MobileNetV2's GPU row varies the same way: none of its convolutions get a window matrix.
+- The last column is commit `a17a5f9`'s convolution on today's compiler: everything else, without the
+  window matrix. The matrix costs memory as well as saving time.
+- The goals for this stage were 8 ms for the CNN step and 10 ms for ResNet-50 on the GPU. Neither was met.
+  In the CNN step, the slowest kernels are the gradient of conv2's weights (0.9 ms), which the matrix units
+  add up in 64 pieces, and copying the window matrix (0.7 ms). ResNet-50 runs about 100 kernels per image
+  on small matrices (14 by 14 places), and no single one takes more than 1.3 ms.
+
+**The matrix units (`TENSOROPS_TENSOR_OPS`).** Recent Apple GPUs have hardware for multiplying small
+matrices, which Metal 4 reaches through `matmul2d`. After lowering, the compiler looks at each loop nest and
+asks whether it is a matrix product: a sum over the product of two inputs, with rows that only the left one
+uses and columns that only the right one uses. It still knows nothing about operators. It finds the matmul
+inside a layer, a gradient or a convolution by the shape of its loops. If so, the GPU runs it on the matrix
+units and then finishes each element with whatever else the loop did, such as adding a bias. On an M5 Pro
+that multiplies at about 5,000 GFLOP/s, against about 550 for the ordinary kernels.
+
+**Splitting long sums (`TENSOROPS_SPLIT`).** A sum with few results and many steps gives the GPU only a
+few threads to run. The compiler cuts such a sum in two: first many partial sums, then their total. One sum
+of 10 million numbers went from 1.2 s to 3 ms. Sums with more than 2,048 results are left alone: cutting
+those made a layer of the MNIST network ten times slower.
+
+**A matrix for convolutions** (no switch: the "before" is commit `a17a5f9`). A convolution reads its image
+through windows. Rows of a window can't be walked with one step, so the matrix units could not take them.
+On the GPU, the windows are now copied into one matrix first: a row for each place in the image, a column
+for each channel and pixel of the window. Then the output and both gradients are plain matrix products. The
+copy costs one pass over memory. On the CPU it made a step 5 times slower, so the CPU reads the windows in
+place as before.
+
+**Threads in a line** (no switch). The GPU runs threads in rows of 32. A loop whose last axis is narrower,
+such as the 3 pixels across a window, left most of each row idle: copying the window matrix used 9 threads
+of every 256. Such loops now number their threads in one line.
+
+**Sharing memory (`TENSOROPS_REUSE`).** Each step used to get memory of its own. Now results that are
+never needed at the same time take turns in the same memory, on both devices. That saves a fifth of the
+memory of a CNN training step, at the same speed. Inputs and results keep memory of their own, which is
+most of ResNet-50's: its weights.
 
 ## What is in it
 
@@ -284,7 +345,7 @@ python benchmarks/conv.py                          # single convolutions, agains
   `spawn`, or use the CPU in them.
 - **Numbers below 1.2e-38** can become 0 on the GPU.
 - **Loops over more than 4,294,967,295 elements** do not run on the GPU. They raise an error.
-- **Fast gradients of convolutions.** They are correct, but slow.
+- **Fast convolutions on the CPU.** They are correct, but a CNN step takes 34 ms against PyTorch's 19.
 - **Recurrent layers, transposed convolutions, resizing,** and batch normalisation while training.
 - **Training an imported model.** It can only be run.
 - **16-bit and 64-bit decimals, and 8-bit and 16-bit integers.** The error names the type.
@@ -316,6 +377,9 @@ optimisers are checked against PyTorch, and ONNX files against ONNX Runtime and 
 | `TENSOROPS_THREADS` | The number of threads. The default is one for each core. |
 | `TENSOROPS_CACHE` | The folder for programs compiled for the CPU. |
 | `TENSOROPS_CC` | The C compiler to use in place of `clang`. |
+| `TENSOROPS_SPLIT` | `0` stops the GPU from cutting long sums in two. |
+| `TENSOROPS_TENSOR_OPS` | `0` stops the GPU from using its matrix units. |
+| `TENSOROPS_REUSE` | `0` gives every temporary memory of its own. |
 
 ## Credit
 
